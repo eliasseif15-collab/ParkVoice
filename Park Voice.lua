@@ -143,6 +143,28 @@ if type(previous) == "table" and type(previous.Destroy) == "function" then
 end
 ENV[ENV_KEY] = nil
 
+-- ===== aba Usuários: só para o dono e amigos =====
+local USERS_TAB_IDS = {
+	[11256967716] = true, -- dono (Lua UI)
+	[978201916] = true, -- amigo
+}
+local USERS_TAB_NAMES = {} -- DESCONHECIDO: @usuário Roblox do amigo, ex. { "NomeDoAmigo" } (não diferencia maiúsculas)
+local function usersTabAllowed()
+	if USERS_TAB_IDS[LocalPlayer.UserId] then
+		return true
+	end
+	local me = string.lower(LocalPlayer.Name)
+	for _, name in ipairs(USERS_TAB_NAMES) do
+		if string.lower(tostring(name)) == me then
+			return true
+		end
+	end
+	return false
+end
+if usersTabAllowed() then
+	table.insert(CONFIG.Tabs, #CONFIG.Tabs, "Usuários")
+end
+
 -- ===================== helpers =====================
 
 local connections = {}
@@ -2701,6 +2723,10 @@ do
 			end)
 		end
 
+		local sharedMode = featureApi.persist.get("s:Tecla com várias funções")
+		if sharedMode ~= "cada" then
+			sharedMode = "juntas"
+		end
 		local keyButtons = {} -- [id] = TextButton
 		local capturingId = nil
 		local function keyText(id)
@@ -2722,9 +2748,9 @@ do
 		intro.LayoutOrder = 0
 		intro.Size = UDim2.new(1, 0, 0, 30)
 		intro.TextXAlignment = Enum.TextXAlignment.Left
-		local hint = label(tab.List, "Hint", "Clique na tecla para trocar. Esc cancela, Backspace remove.", 14, THEME.Muted)
+		local hint = label(tab.List, "Hint", "Clique na tecla para trocar. Esc cancela, Backspace remove. A mesma tecla pode ter várias funções.", 14, THEME.Muted)
 		hint.LayoutOrder = 1
-		hint.Size = UDim2.new(1, 0, 0, 22)
+		hint.Size = UDim2.new(1, 0, 0, 38)
 		hint.TextXAlignment = Enum.TextXAlignment.Left
 		hint.TextWrapped = true
 
@@ -2773,12 +2799,11 @@ do
 
 		local function assign(id, code)
 			if code then
+				-- várias funções podem usar a mesma tecla; só o painel é exclusivo
+				-- (a tecla do painel não vira de outra função e a de outra função não vira do painel)
 				for _, other in ipairs(ACTIONS) do
-					if other.id ~= id and binds[other.id] == code then
-						if other.id == "panel" then
-							return false -- não tira a tecla do painel de outra pessoa sem querer
-						end
-						binds[other.id] = nil
+					if other.id ~= id and binds[other.id] == code and (other.id == "panel" or id == "panel") then
+						return false
 					end
 				end
 			end
@@ -2789,6 +2814,35 @@ do
 			save()
 			return true
 		end
+
+		-- ---------- como funciona uma tecla com várias funções ----------
+		local sharedLabels = { juntas = "ligam todas juntas", cada = "cada uma inverte" }
+		local modeCard = Instance.new("TextButton")
+		modeCard.Name = "Modo_Tecla_Repetida"
+		modeCard.LayoutOrder = #ACTIONS + 2
+		modeCard.Size = UDim2.new(1, 0, 0, 48)
+		modeCard.BackgroundColor3 = THEME.Green
+		modeCard.BorderSizePixel = 0
+		modeCard.AutoButtonColor = false
+		modeCard.Font = THEME.Font
+		modeCard.TextSize = 17
+		modeCard.TextColor3 = THEME.White
+		modeCard.TextXAlignment = Enum.TextXAlignment.Left
+		round(modeCard, 14)
+		modeCard.Parent = tab.List
+		local modePad = Instance.new("UIPadding")
+		modePad.PaddingLeft = UDim.new(0, 16)
+		modePad.Parent = modeCard
+		local function paintMode()
+			modeCard.Text = "Tecla com várias funções: " .. sharedLabels[sharedMode]
+		end
+		paintMode()
+		pressable(modeCard, 0.98, 1.02)
+		modeCard.MouseButton1Click:Connect(function()
+			sharedMode = (sharedMode == "juntas") and "cada" or "juntas"
+			featureApi.persist.set("s:Tecla com várias funções", sharedMode)
+			paintMode()
+		end)
 
 		-- ---------- descarregar o painel ----------
 		local sectionN = #ACTIONS + 3
@@ -2860,13 +2914,35 @@ do
 			if processed or UserInputService:GetFocusedTextBox() then
 				return
 			end
+			local group = {}
 			for _, a in ipairs(ACTIONS) do
 				if a.id ~= "panel" and binds[a.id] == input.KeyCode then
 					local card = featureApi.cards and featureApi.cards[a.id]
 					if card then
-						card.set(not card.get())
+						group[#group + 1] = card
 					end
-					return
+				end
+			end
+			if #group == 0 then
+				return
+			end
+			if sharedMode == "cada" then
+				-- cada função vira o contrário do que está
+				for _, card in ipairs(group) do
+					card.set(not card.get())
+				end
+			else
+				-- juntas: se alguma estiver desligada liga todas; só desliga quando todas já estavam ligadas
+				local anyOff = false
+				for _, card in ipairs(group) do
+					if not card.get() then
+						anyOff = true
+					end
+				end
+				for _, card in ipairs(group) do
+					if card.get() ~= anyOff then
+						card.set(anyOff)
+					end
 				end
 			end
 		end))
@@ -7082,6 +7158,9 @@ local function teardown()
 	if featureApi.autoCleanup then
 		pcall(featureApi.autoCleanup)
 	end
+	if featureApi.tagStop then
+		pcall(featureApi.tagStop)
+	end
 	for _, connection in ipairs(connections) do
 		connection:Disconnect()
 	end
@@ -7177,6 +7256,404 @@ featureApi.unload = function()
 		end)
 	end)
 end
+-- Tag "USER" na cabeça de quem usa o painel (mesmo canal ntfy.sh e mesmo aviso do Lua UI).
+-- Quem avisou com o mesmo JobId do servidor ganha a tag; a sua aparece sempre. Sai junto com o painel.
+do
+	local tagStopFn, tagInfoFn = (function()
+	-- ===================== CONFIG =====================
+	local NTFY_TOPIC = "psyes1h3ym3i8yqesog3fw" -- tópico do canal do Lua UI (SYNC_CHANNEL, decodificado do seu LuaUI.lua)
+	local NTFY_URL = "https://ntfy.sh/"
+	local TAG_TEXT = "USER"
+	local POLL_SECONDS = 9
+	local TAG_COLOR = Color3.fromRGB(63, 191, 106)
+	local TAG_BACK = Color3.fromRGB(15, 42, 26)
+	local TAG_HEIGHT_STUDS = 3.4 -- se ficar por cima de outra tag (ex. do dono), aumente
+	-- ==================================================
+
+	local Players = game:GetService("Players")
+	local HttpService = game:GetService("HttpService")
+	local localPlayer = Players.LocalPlayer
+	if not localPlayer then
+		return
+	end
+
+	local env = {}
+	if typeof(getgenv) == "function" then
+		local okEnv, got = pcall(getgenv)
+		if okEnv and type(got) == "table" then
+			env = got
+		end
+	end
+
+	-- reexecutar troca a instância antiga em vez de duplicar
+	if type(env.__PV_TAG_USER) == "table" and type(env.__PV_TAG_USER.stop) == "function" then
+		pcall(env.__PV_TAG_USER.stop)
+	end
+
+	local TAG_NAME = "PV_UserTag"
+	local alive = true
+	local presence = {} -- [userId] = jobId do último aviso
+	local presenceInfo = {} -- [userId] = {j, n, d} (para a aba Usuários)
+
+	local function httpRequest()
+		local fn = env.request or env.http_request
+		if type(fn) ~= "function" and type(env.syn) == "table" then
+			fn = env.syn.request
+		end
+		if type(fn) == "function" then
+			return fn
+		end
+		return nil
+	end
+
+	local HEADERS = {
+		["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+		["Accept"] = "application/json",
+	}
+
+	local function headers(extra)
+		local out = {}
+		for key, value in pairs(HEADERS) do
+			out[key] = value
+		end
+		for key, value in pairs(extra or {}) do
+			out[key] = value
+		end
+		return out
+	end
+
+	local function request(options)
+		local fn = httpRequest()
+		if not fn then
+			return nil
+		end
+		local ok, response = pcall(fn, options)
+		if ok and type(response) == "table" then
+			return response
+		end
+		return nil
+	end
+
+	-- aviso único de presença, no formato que o Lua UI já lê
+	local function announce()
+		local okEncode, body = pcall(function()
+			return HttpService:JSONEncode({
+				u = localPlayer.UserId,
+				n = localPlayer.Name,
+				d = localPlayer.DisplayName,
+				j = game.JobId,
+			})
+		end)
+		if not okEncode then
+			return false
+		end
+		for attempt = 1, 3 do
+			local response = request({
+				Url = NTFY_URL .. NTFY_TOPIC,
+				Method = "POST",
+				Body = body,
+				Headers = headers({ ["Content-Type"] = "text/plain" }),
+			})
+			if not response then
+				return false
+			end
+			local code = response.StatusCode or response.Status
+			if code == 200 then
+				return true
+			end
+			if attempt < 3 then
+				task.wait(3 * attempt)
+			end
+		end
+		return false
+	end
+
+	local cursor = "12h" -- primeiro lê as últimas 12 h; depois só o que for novo
+	local backoff = nil
+
+	local function poll()
+		local response = request({
+			Url = NTFY_URL .. NTFY_TOPIC .. "/json?poll=1&since=" .. cursor,
+			Method = "GET",
+			Headers = headers(),
+		})
+		if not response then
+			return false
+		end
+		local code = response.StatusCode or response.Status
+		if code == 429 then
+			backoff = math.min(120, (backoff or POLL_SECONDS) * 2)
+			return false
+		end
+		if code ~= 200 then
+			cursor = "12h"
+			return false
+		end
+		backoff = nil
+		for line in string.gmatch(tostring(response.Body or ""), "[^\r\n]+") do
+			local okLine, item = pcall(function()
+				return HttpService:JSONDecode(line)
+			end)
+			if okLine and type(item) == "table" and item.event == "message" then
+				if type(item.id) == "string" then
+					cursor = item.id
+				end
+				if type(item.message) == "string" then
+					local okMsg, data = pcall(function()
+						return HttpService:JSONDecode(item.message)
+					end)
+					if okMsg and type(data) == "table" and tonumber(data.u) and type(data.j) == "string" then
+						presence[tonumber(data.u)] = data.j
+					presenceInfo[tonumber(data.u)] = { j = data.j, n = tostring(data.n or ""), d = tostring(data.d or "") }
+					end
+				end
+			end
+		end
+		return true
+	end
+
+	local function usesScript(player)
+		if player == localPlayer then
+			return true
+		end
+		return presence[player.UserId] ~= nil and presence[player.UserId] == game.JobId
+	end
+
+	local function makeTag(head)
+		local gui = Instance.new("BillboardGui")
+		gui.Name = TAG_NAME
+		gui.Adornee = head
+		gui.Size = UDim2.fromOffset(64, 22)
+		gui.StudsOffset = Vector3.new(0, TAG_HEIGHT_STUDS, 0)
+		gui.AlwaysOnTop = true
+		gui.MaxDistance = 250
+		gui.ResetOnSpawn = false
+
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.fromScale(1, 1)
+		frame.BackgroundColor3 = TAG_BACK
+		frame.BorderSizePixel = 0
+		frame.Parent = gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 6)
+		corner.Parent = frame
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = TAG_COLOR
+		stroke.Thickness = 1.5
+		stroke.Parent = frame
+
+		local text = Instance.new("TextLabel")
+		text.Size = UDim2.fromScale(1, 1)
+		text.BackgroundTransparency = 1
+		text.Font = Enum.Font.GothamBold
+		text.Text = TAG_TEXT
+		text.TextSize = 14
+		text.TextColor3 = TAG_COLOR
+		text.Parent = frame
+
+		gui.Parent = head
+		return gui
+	end
+
+	local function refreshTags()
+		for _, player in ipairs(Players:GetPlayers()) do
+			local character = player.Character
+			local head = character and character:FindFirstChild("Head")
+			if head then
+				local tag = head:FindFirstChild(TAG_NAME)
+				if usesScript(player) then
+					if not tag then
+						pcall(makeTag, head)
+					end
+				elseif tag then
+					tag:Destroy()
+				end
+			end
+		end
+	end
+
+	local function removeAllTags()
+		for _, player in ipairs(Players:GetPlayers()) do
+			local character = player.Character
+			local head = character and character:FindFirstChild("Head")
+			local tag = head and head:FindFirstChild(TAG_NAME)
+			if tag then
+				tag:Destroy()
+			end
+		end
+	end
+
+	local function stop()
+		if not alive then
+			return
+		end
+		alive = false
+		removeAllTags()
+		if env.__PV_TAG_USER and env.__PV_TAG_USER.stop == stop then
+			env.__PV_TAG_USER = nil
+		end
+	end
+	env.__PV_TAG_USER = { stop = stop }
+
+	-- repõe as tags (respawn, jogador novo) sem depender de eventos
+	task.spawn(function()
+		while alive do
+			pcall(refreshTags)
+			task.wait(0.5)
+		end
+	end)
+
+	-- publica uma vez e depois lê o canal
+	task.spawn(function()
+		task.wait(1 + math.random() * 2)
+		pcall(announce)
+		while alive do
+			pcall(poll)
+			task.wait(backoff or POLL_SECONDS)
+		end
+	end)
+
+	if not httpRequest() then
+		pcall(warn, "[ParkVoice Tag] o executor não tem request/http_request: só a sua tag aparece, e só para você.")
+	end
+
+	return stop, function()
+		return presenceInfo
+	end
+	end)()
+	featureApi.tagStop = function()
+		if type(tagStopFn) == "function" then
+			pcall(tagStopFn)
+		end
+	end
+	featureApi.tagUsers = tagInfoFn
+end
+
+-- ===================== aba Usuários (só dono e amigos) =====================
+-- Mostra quem está usando o painel/Lua UI: neste servidor e, à parte, quem avisou em outros servidores.
+__PV_STAGE = "usuarios"
+do
+	local tab = tabs["Usuários"]
+	if tab then
+		local page = tab.List
+		local function header(order, text)
+			local item = label(page, "Section_" .. text, text, 22, THEME.GreenDark)
+			item.LayoutOrder = order
+			item.Size = UDim2.new(1, 0, 0, 30)
+			item.TextXAlignment = Enum.TextXAlignment.Left
+			return item
+		end
+		local function note(order, text)
+			local item = label(page, "Note_" .. order, text, 15, THEME.GreenDark)
+			item.LayoutOrder = order
+			item.Size = UDim2.new(1, 0, 0, 40)
+			item.TextWrapped = true
+			item.TextXAlignment = Enum.TextXAlignment.Left
+			return item
+		end
+		local function box(order, name)
+			local frame = Instance.new("Frame")
+			frame.Name = name
+			frame.LayoutOrder = order
+			frame.Size = UDim2.new(1, 0, 0, 0)
+			frame.AutomaticSize = Enum.AutomaticSize.Y
+			frame.BackgroundTransparency = 1
+			frame.BorderSizePixel = 0
+			local layout = Instance.new("UIListLayout")
+			layout.SortOrder = Enum.SortOrder.LayoutOrder
+			layout.Padding = UDim.new(0, 6)
+			layout.Parent = frame
+			frame.Parent = page
+			return frame
+		end
+		local function addRow(parent, order, title, subtitle)
+			local card = Instance.new("Frame")
+			card.Name = "Usuario_" .. order
+			card.LayoutOrder = order
+			card.Size = UDim2.new(1, 0, 0, 40)
+			card.BackgroundColor3 = THEME.Green
+			card.BorderSizePixel = 0
+			round(card, 12)
+			card.Parent = parent
+			local name = label(card, "Name", title, 18, THEME.White)
+			name.Position = UDim2.fromOffset(12, 0)
+			name.Size = UDim2.new(0.62, -12, 1, 0)
+			name.TextXAlignment = Enum.TextXAlignment.Left
+			name.TextTruncate = Enum.TextTruncate.AtEnd
+			local extra = label(card, "Extra", subtitle, 14, THEME.White)
+			extra.Position = UDim2.new(0.62, 0, 0, 0)
+			extra.Size = UDim2.new(0.38, -12, 1, 0)
+			extra.TextXAlignment = Enum.TextXAlignment.Right
+			extra.TextTruncate = Enum.TextTruncate.AtEnd
+		end
+		local function clear(frame)
+			for _, child in ipairs(frame:GetChildren()) do
+				if child:IsA("Frame") then
+					child:Destroy()
+				end
+			end
+		end
+		local function shownName(entry)
+			if entry.d ~= "" and entry.n ~= "" and entry.d ~= entry.n then
+				return entry.d .. " (@" .. entry.n .. ")"
+			end
+			return (entry.n ~= "" and entry.n) or (entry.d ~= "" and entry.d) or "?"
+		end
+
+		header(1, "Neste servidor")
+		local countLabel = note(2, "")
+		local here = box(3, "Aqui")
+		header(4, "Em outros servidores")
+		note(5, "Avisaram nas últimas 12 h. Podem já ter saído do jogo.")
+		local there = box(6, "Outros")
+
+		local function refresh()
+			local info = (featureApi.tagUsers and featureApi.tagUsers()) or {}
+			clear(here)
+			clear(there)
+			local mine = {}
+			local inServer = {}
+			for _, player in ipairs(Players:GetPlayers()) do
+				local entry = info[player.UserId]
+				if player == LocalPlayer then
+					mine = { d = player.DisplayName, n = player.Name }
+				elseif entry and entry.j == game.JobId then
+					inServer[#inServer + 1] = { id = player.UserId, entry = entry }
+				end
+			end
+			table.sort(inServer, function(a, b)
+				return shownName(a.entry):lower() < shownName(b.entry):lower()
+			end)
+			addRow(here, 1, shownName(mine), "você")
+			for index, item in ipairs(inServer) do
+				addRow(here, index + 1, shownName(item.entry), tostring(item.id))
+			end
+			countLabel.Text = tostring(#inServer + 1) .. " usando agora neste servidor"
+			local others = {}
+			for id, entry in pairs(info) do
+				if entry.j ~= game.JobId and id ~= LocalPlayer.UserId then
+					others[#others + 1] = { id = id, entry = entry }
+				end
+			end
+			table.sort(others, function(a, b)
+				return shownName(a.entry):lower() < shownName(b.entry):lower()
+			end)
+			for index = 1, math.min(#others, 25) do
+				addRow(there, index, shownName(others[index].entry), tostring(others[index].id))
+			end
+		end
+
+		task.spawn(function()
+			while not destroyed do
+				if page.Visible then
+					pcall(refresh)
+				end
+				task.wait(2)
+			end
+		end)
+	end
+end
+
 ENV[ENV_KEY] = handle
 featureApi.persist.start()
 
