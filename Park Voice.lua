@@ -3546,7 +3546,7 @@ do
 		-- rebate no instante exato e carrega a energia (smash) sozinho.
 		;(function()
 			local HttpService = game:GetService("HttpService")
-			local PP = { on = false, served = nil, serveSeen = nil, swung = {}, nextCharge = 0, rules = nil, rulesTried = false }
+			local PP = { on = false, served = nil, serveSeen = nil, cur = nil, stats = { sent = 0, ok = 0, retry = 0, miss = 0 }, log = {}, nextCharge = 0, rules = nil, rulesTried = false }
 			local function ppRemote()
 				local f = game:GetService("ReplicatedStorage"):FindFirstChild("MinigameFramework")
 				local r = f and f:FindFirstChild("Remotes")
@@ -3562,13 +3562,25 @@ do
 				end
 				return PP.rules
 			end
+			local ppCache = setmetatable({}, { __mode = "k" })
 			local function ppDecode(station, name)
 				local raw = station:GetAttribute(name)
 				if type(raw) ~= "string" or raw == "" then
 					return nil
 				end
+				local perStation = ppCache[station]
+				if not perStation then
+					perStation = {}
+					ppCache[station] = perStation
+				end
+				local hit = perStation[name]
+				if hit and hit.raw == raw then
+					return hit.val
+				end
 				local ok, v = pcall(HttpService.JSONDecode, HttpService, raw)
-				return ok and v or nil
+				v = ok and v or nil
+				perStation[name] = { raw = raw, val = v }
+				return v
 			end
 			local function ppStations()
 				local list = {}
@@ -3628,26 +3640,86 @@ do
 				if not ball or type(ball.id) ~= "number" or type(ball.hit) ~= "number" then
 					return
 				end
-				-- bola de outra jogada (velha): ignora
-				if state.server ~= (ball.rally % 2 == 0 and ball.by or 3 - ball.by) then
-					return
-				end
 				local rules = ppRules()
-				if ball.by ~= mine then
-					-- a bola vem para mim: rebate no instante perfeito (hit), dentro da janela win
-					local tries = PP.swung[ball.id]
-					if sNow >= ball.hit - 0.02 and sNow <= ball.hit + (ball.win or 0.2) then
-						if not tries or (tries.n < 2 and now - tries.at > 0.2) then
-							PP.swung[ball.id] = { n = (tries and tries.n or 0) + 1, at = now }
+				local win = tonumber(ball.win) or 0.2
+				local incoming = ball.by ~= mine
+				local cur = PP.cur
+				if cur and ball.id ~= cur.id then
+					-- apareceu bola nova: se agora ela é minha, a rebatida anterior foi aceita pelo servidor
+					if ball.by == mine and ball.id > cur.id then
+						PP.stats.ok = PP.stats.ok + 1
+					else
+						PP.stats.miss = (PP.stats.miss or 0) + 1
+						local lg = PP.log
+						lg[#lg + 1] = string.format("miss id=%s n=%d sent_t=%.3f hit=%.3f dt=%+.3f win=%.3f kind=%s rally=%s ping=%.0fms viaTap=%s newBall(id=%s by=%s)",
+							tostring(cur.id), cur.n, cur.t or 0, cur.hit or 0, (cur.t or 0) - (cur.hit or 0), cur.win or 0, tostring(cur.kind), tostring(cur.rally), (cur.ping or 0) * 1000, tostring(cur.tap), tostring(ball.id), tostring(ball.by))
+						if #lg > 60 then table.remove(lg, 1) end
+					end
+					PP.cur, cur = nil, nil
+				end
+				-- ping suavizado (a média evita que um pico isolado desloque o toque)
+				local okg, pingRaw = pcall(function() return game:GetService("Players").LocalPlayer:GetNetworkPing() end)
+				pingRaw = okg and pingRaw or 0
+				PP.ping = PP.ping and (PP.ping * 0.8 + pingRaw * 0.2) or pingRaw
+				local pingNow = PP.ping
+				-- o swing leva ~ping/2 até o servidor: o toque sai adiantado por esse tempo, mas sempre dentro da janela
+				-- (nunca antes de hit - win + 0.04, senão o servidor devolve "early")
+				local lead = math.max(0, math.min(pingNow * 0.5, win - 0.04))
+				local fire = ball.hit - lead - 0.005
+				if incoming and sNow >= fire and sNow <= ball.hit + win then
+					if not cur then
+						-- 1ª tentativa: toque real (Espaço) para o cliente do jogo prever e animar; só se a janela do Roblox estiver
+						-- em foco e sem caixa de texto selecionada, senão o cliente ignora o toque. Sem isso vai direto pelo remote.
+						PP.cur = { id = ball.id, n = 1, at = now, t = sNow, hit = ball.hit, win = win, kind = ball.kind, rally = ball.rally, ping = pingNow }
+						PP.stats.sent = PP.stats.sent + 1
+						local focusOk = true
+						pcall(function()
+							local uis = game:GetService("UserInputService")
+							if uis:GetFocusedTextBox() then
+								focusOk = false
+							end
+						end)
+						if focusOk and type(PP.winActive) == "nil" then
+							local okl, env = pcall(function() return typeof(getgenv) == "function" and getgenv() or nil end)
+							local fn = okl and env and (rawget(env, "iswindowactive") or rawget(env, "isrbxactive"))
+							PP.winActive = type(fn) == "function" and fn or false
+						end
+						if focusOk and PP.winActive then
+							local oka, act = pcall(PP.winActive)
+							focusOk = not (oka and act == false)
+						end
+						local vim = PP.vim
+						if vim == nil then
+							local okv, v = pcall(game.GetService, game, "VirtualInputManager")
+							PP.vim = okv and v or false
+							vim = PP.vim
+						end
+						local tapped = false
+						if focusOk and vim then
+							tapped = pcall(function()
+								vim:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+								task.defer(function()
+									pcall(vim.SendKeyEvent, vim, false, Enum.KeyCode.Space, false, game)
+								end)
+							end)
+						end
+						PP.cur.tap = tapped
+						if not tapped then
 							remote:FireServer(station, { type = "swing", token = state.token, id = ball.id, t = sNow })
 						end
+					elseif cur.n < 3 and now - cur.at >= math.max(0.06, pingNow * 1.2 + 0.03) then
+						-- a bola ainda é a mesma: o servidor não confirmou. Reforça pelo remote (swing repetido é inofensivo,
+						-- o próprio jogo aceita vários toques por segundo), ainda dentro da janela
+						cur.n, cur.at = cur.n + 1, now
+						PP.stats.retry = PP.stats.retry + 1
+						remote:FireServer(station, { type = "swing", token = state.token, id = ball.id, t = sNow })
 					end
-					PP.swung[ball.id - 40] = nil
 				end
-				-- energia para o smash: toques de carga enquanto a bola não pode ser rebatida
+				-- energia para o smash: sem carga perto da rebatida, para o swing ser o único envio nessa hora
+				local nearHit = incoming and sNow >= ball.hit - 0.3 and sNow <= ball.hit + win + 0.15
 				local energy = ppDecode(station, "PongEnergy")
 				local full = rules and rules.FULL or 100
-				if now >= PP.nextCharge and (not energy or (energy[mine] or 0) < full) then
+				if not nearHit and now >= PP.nextCharge and (not energy or (energy[mine] or 0) < full) then
 					local charging = ball.by == mine
 					if not charging and rules then
 						local ok, mode = pcall(rules.mode, ball, mine, sNow)
@@ -3664,9 +3736,16 @@ do
 					pcall(ppStep)
 				end
 			end))
+			surfaces.pongStats = function() return PP.stats end
+			surfaces.pongLog = function()
+				local s = string.format("Ping Pong: enviados=%d aceitos=%d perdidos=%d reforcos=%d\n", PP.stats.sent, PP.stats.ok, PP.stats.miss or 0, PP.stats.retry)
+				return s .. table.concat(PP.log, "\n")
+			end
 			surfaces.setPong = function(value)
 				PP.on = value and true or false
-				PP.served, PP.serveSeen, PP.swung, PP.nextCharge = nil, nil, {}, 0
+				PP.served, PP.serveSeen, PP.cur, PP.nextCharge = nil, nil, nil, 0
+				PP.stats = { sent = 0, ok = 0, retry = 0, miss = 0 }
+				PP.log = {}
 			end
 		end)()
 
@@ -3833,7 +3912,7 @@ do
 		reg("ctp", toggleCard(playerTab.List, 7, "Teleporte no clique", sf.setCtp))
 		toggleCard(playerTab.List, 8, "Câmera infinita", sf.setZoom)
 		toggleCard(playerTab.List, 9, "Ponto de spawn", sf.setSpawn)
-		toggleCard(playerTab.List, 10, "Tropeçar", sf.setTrip)
+		reg("trip", toggleCard(playerTab.List, 10, "Tropeçar", sf.setTrip))
 	end
 end
 
@@ -3856,6 +3935,7 @@ do
 			{ id = "air", text = "Andar no ar" },
 			{ id = "water", text = "Andar na água" },
 			{ id = "ctp", text = "Teleporte no clique" },
+			{ id = "trip", text = "Tropeçar" },
 			{ id = "orq", text = "Auto Orquestra" },
 		}
 		local binds = { panel = CONFIG.ToggleKey, fly = Enum.KeyCode.F } -- [id] = Enum.KeyCode
@@ -5346,717 +5426,486 @@ return c.X >= ap.X and c.Y >= ap.Y and c.X <= ap.X + asz.X and c.Y <= ap.Y + asz
 end
 
 
-local DIRS = {Up = {0, -1}, Down = {0, 1}, Left = {-1, 0}, Right = {1, 0}}
+-- ===== Jogos do celular (ParkPhoneGames): o bot lê o estado do próprio jogo e manda a entrada pelo jogo =====
+local PH = {openAt = 0, scanAt = 0, playAt = 0, whackAt = setmetatable({}, {__mode = "k"})}
+A.PH = PH
+local GAME = {snake = "Snake", pong = "Pong", stroop = "Stroop", sim = "Simon", slide = "Slide", memory = "Memory", flap = "Flappy", whack = "Whack", bubble = "Bubble"}
+local KEYOF = {}
+for k, n in pairs(GAME) do KEYOF[n] = k end
+local getUp = getupvalues or (debug and debug.getupvalues)
 
-
-local function snakeCycle(cols, rows)
-if A.cyc and A.cyc.cols == cols and A.cyc.rows == rows then return A.cyc end
-local cyc = {cols = cols, rows = rows, n = cols * rows, idx = {}, ok = false}
-A.cyc = cyc
-if cols < 2 or rows < 2 or (cols * rows) % 2 ~= 0 then return cyc end
-local W2, H2, tr = cols, rows, false
-if H2 % 2 ~= 0 then W2, H2, tr = rows, cols, true end 
-local path = {}
-local function add(x, y) if tr then x, y = y, x end path[#path + 1] = {x, y} end
-for x = 0, W2 - 1 do add(x, 0) end
-for y = 1, H2 - 1 do
-if y % 2 == 1 then for x = W2 - 1, 1, -1 do add(x, y) end
-else for x = 1, W2 - 1 do add(x, y) end end
+local function ups(fn)
+if type(fn) ~= "function" or not getUp then return {} end
+local ok, t = pcall(getUp, fn)
+return (ok and type(t) == "table") and t or {}
 end
-for y = H2 - 1, 1, -1 do add(0, y) end
-if #path ~= cyc.n then return cyc end
-for i, c in ipairs(path) do cyc.idx[c[2] * cols + c[1]] = i - 1 end
-cyc.ok = true
-return cyc
+local function hasKeys(t, keys)
+if type(t) ~= "table" then return false end
+for _, k in ipairs(keys) do if rawget(t, k) == nil then return false end end
+return true
 end
-local function snakeStep()
-local b = ensureOpen("SnakeApp", "BaseSnake")
-if not b then return end
-A.restartIfOver(b)
-local area = b:FindFirstChild("GameArea")
-local root = area and area:FindFirstChild("RenderRoot")
-local pad = b:FindFirstChild("DPad")
-if not (root and pad) then return end
-local segs, food, head = {}, nil, nil
-for _, f in ipairs(root:GetChildren()) do
-if f:IsA("Frame") and f.Visible then
-if f:FindFirstChildOfClass("UIStroke") then food = f
-else
-segs[#segs + 1] = f
-if not head and f:FindFirstChildWhichIsA("Frame") then head = f end
+local function upState(jogo, keys, names)
+for _, nm in ipairs(names) do
+for _, v in pairs(ups(jogo[nm])) do if hasKeys(v, keys) then return v end end
 end
-end
-end
-if not (head and food) then return end
-
-if segs[1] ~= head then
-for i, f in ipairs(segs) do if f == head then table.remove(segs, i) break end end
-table.insert(segs, 1, head)
-end
-local function cen(f) return f.AbsolutePosition + f.AbsoluteSize / 2 end
-local pitch = head.AbsoluteSize.X * 1.0868
-if #segs >= 2 then
-local d = (cen(segs[1]) - cen(segs[2]))
-local m = math.max(math.abs(d.X), math.abs(d.Y))
-if m > 4 then pitch = m end
-end
-local o = root.AbsolutePosition
-local cols = math.max(2, math.floor(root.AbsoluteSize.X / pitch + 0.5))
-local rows = math.max(2, math.floor(root.AbsoluteSize.Y / pitch + 0.5))
-local function cell(f)
-local c = cen(f)
-return math.floor((c.X - o.X) / pitch), math.floor((c.Y - o.Y) / pitch)
-end
-local hx, hy = cell(head)
-local fx, fy = cell(food)
-local sig = hx .. "," .. hy .. ">" .. fx .. "," .. fy .. "#" .. #segs
-local tnow = os.clock()
-if A.snakeSig == sig and tnow - (A.snakeAt or 0) < 0.35 then return end 
-A.snakeSig, A.snakeAt = sig, tnow
-local order = {"Up", "Right", "Down", "Left"} 
-if #segs >= 2 then
-local nx0, ny0 = cell(segs[2])
-local dx0, dy0 = hx - nx0, hy - ny0
-for i, nm in ipairs(order) do
-local d0 = DIRS[nm]
-if d0[1] == dx0 and d0[2] == dy0 then table.remove(order, i) table.insert(order, 1, nm) break end
-end
-end
-local blocked = {}
-for i = 2, #segs - 1 do
-local x, y = cell(segs[i])
-blocked[x .. "," .. y] = true
-end
-local function free(x, y) return x >= 0 and y >= 0 and x < cols and y < rows and not blocked[x .. "," .. y] end
-
-do
-local cyc = snakeCycle(cols, rows)
-if cyc.ok then
-local N, idx = cyc.n, cyc.idx
-local function try(sign)
-local function ix(x, y)
-local i = idx[y * cols + x]
-if i == nil then return nil end
-if sign < 0 then i = N - 1 - i end
-return i
-end
-local hi, fi = ix(hx, hy), ix(fx, fy)
-if not hi or not fi then return nil end
-
-local tx, ty = cell(segs[#segs])
-local ti = ix(tx, ty)
-if not ti then return nil end
-local prevI, span = ti, 0
-for k = #segs - 1, 1, -1 do
-local bx, by = cell(segs[k])
-local bi = ix(bx, by)
-if not bi then return nil end
-local st = (bi - prevI) % N
-if st == 0 then return nil end
-span = span + st
-prevI = bi
-end
-if span >= N then return nil end
-local T = (ti - hi) % N 
-if #segs == 1 then T = N end
-local df = (fi - hi) % N 
-local maxD = 1
-if #segs * 2 < N then maxD = math.max(1, math.min(df, T - 3)) end 
-local bestN, bestD = nil, 0
-for _, n in ipairs(order) do
-local d = DIRS[n]
-local nx, ny = hx + d[1], hy + d[2]
-if free(nx, ny) then
-local ni = ix(nx, ny)
-if ni then
-local dd = (ni - hi) % N
-if dd >= 1 and dd <= maxD and dd > bestD then bestN, bestD = n, dd end
-end
-end
-end
-return bestN
-end
-local first = A.cycSign or 1
-local choice = try(first)
-if not choice then choice = try(-first) if choice then A.cycSign = -first end end
-if choice and pad:FindFirstChild(choice) then press(pad[choice]) return end
+if getgc then
+local ck = table.concat(keys, ",")
+local c = PH.gcCache and PH.gcCache[ck]
+if c and os.clock() < c.exp then return c.v end
+local found
+for _, t in ipairs(getgc(true)) do if hasKeys(t, keys) then found = t end end
+PH.gcCache = PH.gcCache or {}
+PH.gcCache[ck] = {v = found, exp = os.clock() + 1.5}
+return found
 end
 end
 
-local prev, queue, qi = {}, {{hx, hy}}, 1
-prev[hx .. "," .. hy] = false
-local found = false
-while qi <= #queue do
-local cur = queue[qi] qi = qi + 1
-if cur[1] == fx and cur[2] == fy then found = true break end
-for _, dn in ipairs(order) do
-local d = DIRS[dn]
-local nx, ny = cur[1] + d[1], cur[2] + d[2]
-local k = nx .. "," .. ny
-if free(nx, ny) and prev[k] == nil then
-prev[k] = cur[1] .. "," .. cur[2]
-queue[#queue + 1] = {nx, ny}
+local function sessionValid(x)
+if type(x) ~= "table" then return false end
+local r, j, e = rawget(x, "root"), rawget(x, "jogo"), rawget(x, "estado")
+return typeof(r) == "Instance" and r.Parent ~= nil and r:IsDescendantOf(game) and type(j) == "table" and type(e) == "string" and type(rawget(x, "nome")) == "string" and KEYOF[x.nome] ~= nil and type(j.passo) == "function"
+end
+local function liveSession(nome)
+local s = PH.sess
+if sessionValid(s) and (not nome or s.nome == nome) then return s end
+PH.sess = nil
+if not getgc or os.clock() < PH.scanAt then return nil end
+PH.scanAt = os.clock() + 0.4
+for _, t in ipairs(getgc(true)) do
+if type(t) == "table" and rawget(t, "nome") ~= nil and sessionValid(t) and (not nome or t.nome == nome) then
+PH.sess = t
+return t
 end
 end
-end
-local function area_from(x, y)
-local seen, st, n = {[x .. "," .. y] = true}, {{x, y}}, 0
-while #st > 0 do
-local c = table.remove(st)
-n = n + 1
-for _, dn in ipairs(order) do
-local d = DIRS[dn]
-local nx, ny = c[1] + d[1], c[2] + d[2]
-local k = nx .. "," .. ny
-if free(nx, ny) and not seen[k] then seen[k] = true st[#st + 1] = {nx, ny} end
-end
-end
-return n
-end
-local pick
-if found then
-local k = fx .. "," .. fy
-local stepk = k
-while prev[k] do stepk = k k = prev[k] end
-local sx, sy = string.match(stepk, "(-?%d+),(-?%d+)")
-sx, sy = tonumber(sx), tonumber(sy)
-if area_from(sx, sy) >= #segs then
-for _, n in ipairs(order) do local d = DIRS[n] if hx + d[1] == sx and hy + d[2] == sy then pick = n end end
-end
-end
-if not pick then
-local best = -1
-for _, n in ipairs(order) do
-local d = DIRS[n]
-local nx, ny = hx + d[1], hy + d[2]
-if free(nx, ny) then
-local a = area_from(nx, ny)
-if a > best then best = a pick = n end
-end
-end
-end
-if pick and pad:FindFirstChild(pick) then press(pad[pick]) end
 end
 
-
-local function reflect(x, lo, hi)
-local w = hi - lo
-if w <= 0 then return x end
-local t = (x - lo) % (2 * w)
-if t > w then t = 2 * w - t end
-return lo + t
-end
-local function pongStep()
-local b = ensureOpen("PongApp", "BasePong")
-if not b then holdDown(nil) return end
-local area, ctl = b:FindFirstChild("GameArea"), b:FindFirstChild("Controls")
-if not (area and ctl) then return end
-local objs = {}
-for _, f in ipairs(area:GetChildren()) do
-if f:IsA("GuiObject") and f.Visible and not f:IsA("GuiButton") and f.Name ~= "CenterLine" and f.AbsoluteSize.X > 1 then objs[#objs + 1] = f end
-end
-if #objs < 2 then A.restartIfOver(b) return end
-table.sort(objs, function(a, c) return a.AbsoluteSize.X * a.AbsoluteSize.Y < c.AbsoluteSize.X * c.AbsoluteSize.Y end)
-local ball = objs[1]
-local pad
-for _, f in ipairs(objs) do
-if f ~= ball and (not pad or f.AbsolutePosition.Y > pad.AbsolutePosition.Y) then pad = f end
-end
-if not pad then return end
-local ap, asz = area.AbsolutePosition, area.AbsoluteSize
-local bc, pc = ball.AbsolutePosition + ball.AbsoluteSize / 2, pad.AbsolutePosition + pad.AbsoluteSize / 2
-local now = os.clock()
-local P = A.pong or {}
-A.pong = P
-local target = bc.X
-if P.t and now - P.t > 0.004 then
-local dt = now - P.t
-local vx0, vy0 = (bc.X - P.x) / dt, (bc.Y - P.y) / dt
-local vx, vy = (P.vx or vx0) * 0.5 + vx0 * 0.5, (P.vy or vy0) * 0.5 + vy0 * 0.5 
-P.vx, P.vy = vx, vy
-if vy > 20 and pc.Y > bc.Y then
-local tt = (pc.Y - pad.AbsoluteSize.Y / 2 - bc.Y) / vy
-target = reflect(bc.X + vx * tt, ap.X + ball.AbsoluteSize.X / 2, ap.X + asz.X - ball.AbsoluteSize.X / 2)
-elseif vy < -20 then
-target = ap.X + asz.X / 2 
+local function hudButton()
+if PH.hud and PH.hud.Parent then return PH.hud end
+for _, d in ipairs(LP:WaitForChild("PlayerGui"):GetDescendants()) do
+if d.Name == "ParkPhoneButton" and d:IsA("GuiButton") then PH.hud = d return d end
 end
 end
-P.t, P.x, P.y = now, bc.X, bc.Y
-local dead = pad.AbsoluteSize.X * 0.12
-local want
-if target > pc.X + dead then want = ctl:FindFirstChild("Right")
-elseif target < pc.X - dead then want = ctl:FindFirstChild("Left") end
-holdDown(want)
-end
-A.cleanup.pong = function() holdDown(nil) A.pong = nil end
-
-
-local function colorDist(a, c) return (a.R - c.R) ^ 2 + (a.G - c.G) ^ 2 + (a.B - c.B) ^ 2 end
-local function numIn(t) return tonumber(string.match(t or "", "%d+")) end
-local function stroopStep()
-local b = ensureOpen("StroopApp", "BaseStroop")
-if not b then return end
-local word, box, score = b:FindFirstChild("Word"), b:FindFirstChild("Buttons"), b:FindFirstChild("Score")
-if not (word and box and score) then return end
-A.restartIfOver(b)
-local S = A.stroop or {mode = "ink", fails = 0}
-A.stroop = S
-local sc = numIn(score.Text) or 0
-local txt = word.Text
-local wsig = txt .. "|" .. word.TextColor3:ToHex()
-if S.pending then
-local age = os.clock() - S.pending.t
-if age < 0.1 then return end
-local changed = wsig ~= S.pending.sig
-if sc > S.pending.sc then S.fails = 0 S.pending = nil
-elseif changed or age > 0.9 then
-
-S.fails = S.fails + 1
-if S.fails >= 2 then S.mode = S.mode == "ink" and "text" or "ink" S.fails = 0 end
-S.pending = nil
-else return end 
-end
-if txt == "" or txt == "—" then return end
-local best, bd
-for _, btn in ipairs(box:GetChildren()) do
-if btn:IsA("GuiButton") and btn.Visible then
-if S.mode == "text" then
-if string.upper(btn.Text) == string.upper(txt) then best = btn break end
-else
-local d = colorDist(btn.BackgroundColor3, word.TextColor3)
-if not bd or d < bd then bd, best = d, btn end
-end
-end
-end
-if best then
-press(best)
-S.pending = {t = os.clock(), sc = sc, sig = wsig}
-end
-end
-A.cleanup.stroop = function() A.stroop = nil end
-
-
-local function simonStep()
-local b = ensureOpen("SimonApp", "BaseSimon")
-if not b then return end
-local grid, status = b:FindFirstChild("Grid"), b:FindFirstChild("Status")
-if not (grid and status) then return end
-local M = A.sim or {base = {}, flash = {}, seq = {}, turn = false}
-A.sim = M
-if #M.seq == 0 and not M.busy then A.restartIfOver(b) end
-local st = string.lower(status.Text or "")
-local myTurn = string.find(st, "vez") ~= nil or string.find(st, "turn") ~= nil
-if M.busy then return end
-if myTurn and not M.turn then
-M.turn = true
-if #M.seq > 0 then
-M.busy = true
-local seq = M.seq
-task.spawn(function()
-task.wait(0.15)
-for _, nm in ipairs(seq) do
-local btn = grid:FindFirstChild(nm)
-if not A.on.sim then break end
-if btn then press(btn) end
-task.wait(0.2)
-end
-M.busy = false
-M.seq = {}
-M.base, M.flash = {}, {}
-end)
-end
+local function openApp(key)
+if not A.openApp or os.clock() < PH.openAt then return end
+PH.openAt = os.clock() + 1.3
+local ui = phone()
+if not (ui and shown(ui)) then
+local h = hudButton()
+if h then press(h) end
 return
 end
-if not myTurn then
-if M.turn then M.turn = false M.seq = {} end
-if #M.seq == 0 and next(M.flash) == nil and M.seqAt and os.clock() - M.seqAt > 8 then M.base = {} end
-for _, btn in ipairs(grid:GetChildren()) do
-if btn:IsA("GuiButton") then
-local sc = btn:FindFirstChildOfClass("UIScale")
-local sig = bright(btn.BackgroundColor3) + (1 - btn.BackgroundTransparency) * 0.5 + (sc and sc.Scale or 1) * 0.2
-local base0 = M.base[btn.Name]
-if not base0 then M.base[btn.Name] = sig
-else
-local diff = math.abs(sig - base0)
-if diff > 0.05 then
-if not M.flash[btn.Name] then
-M.flash[btn.Name] = true
-M.seqAt = os.clock()
-M.seq[#M.seq + 1] = btn.Name
+local bb = ui:FindFirstChild("BaseButtons")
+local btn = bb and bb:FindFirstChild(GAME[key] .. "App")
+if btn then press(btn) end
 end
-else
-M.flash[btn.Name] = false
-M.base[btn.Name] = base0 * 0.9 + sig * 0.1
+local function pressPlay(S)
+if os.clock() < PH.playAt then return end
+for _, d in ipairs(S.root:GetDescendants()) do
+if d:IsA("TextLabel") and d.Text == "Play" and d.Visible and d.Parent and d.Parent:IsA("GuiButton") and shown(d.Parent) then
+PH.playAt = os.clock() + 1.0
+press(d.Parent)
+return
 end
 end
 end
+local function phoneStep(key, tick)
+return function()
+local S = liveSession(GAME[key])
+if not S then openApp(key) task.wait(0.25) return end
+if S.estado == "jogando" then tick(S) return end
+if S.estado == "inicio" or A.autoRestart then pressPlay(S) end
+task.wait(0.15)
 end
 end
-end
-A.cleanup.sim = function() A.sim = nil end
+local function tecla(S, nome) pcall(S.jogo.tecla, nome, true) end
+local function running(S, key) return A.on[key] and not Reg.unloading and sessionValid(S) and S.estado == "jogando" end
 
-
-local function solvePuzzle(bd, N, W, limit)
-local size = N * N
-W = W or 1.8
-limit = limit or 25
-local tStart, tY = os.clock(), os.clock()
-local gr, gc = {}, {}
-for v = 1, size - 1 do gr[v] = math.floor((v - 1) / N) gc[v] = (v - 1) % N end
-local h = 0
-local blank
-for i = 1, size do
-local v = bd[i]
-if v == 0 then blank = i
-else h = h + math.abs(math.floor((i - 1) / N) - gr[v]) + math.abs((i - 1) % N - gc[v]) end
+-- ---------- Snake (grade 12x14, estado: corpo/fruta/dx/dy/fila) ----------
+local DNAME = {{-1, 0, "esq"}, {1, 0, "dir"}, {0, -1, "cima"}, {0, 1, "baixo"}}
+function PH.snakeNext(corpo, fruta, C, L)
+local n = #corpo
+local function key(x, y) return (y - 1) * C + x end
+-- o jogo confere a colisão contra o corpo inteiro (rabo incluso) antes de andar: no passo t a célula de índice i ainda está ocupada se t <= n - i + 1
+local function bfs(sx, sy, tx, ty, body)
+local m = #body
+local idxAt = {}
+for i = 1, m do idxAt[key(body[i][1], body[i][2])] = i end
+local prev, q, qi, dist = {[key(sx, sy)] = false}, {{sx, sy}}, 1, {[key(sx, sy)] = 0}
+while qi <= #q do
+local c = q[qi] qi = qi + 1
+local ck = key(c[1], c[2])
+if c[1] == tx and c[2] == ty and ck ~= key(sx, sy) then
+local path, cx, cy, k = {}, tx, ty, ck
+while prev[k] do
+table.insert(path, 1, {cx, cy})
+local p = prev[k]
+cx, cy = p[1], p[2]
+k = key(cx, cy)
 end
-local path, nodes = {}, 0
-local OPP = {[1] = 2, [2] = 1, [3] = 4, [4] = 3}
-local DR, DC = {-1, 1, 0, 0}, {0, 0, -1, 1}
-local function search(g, bound, last)
-if g + W * h > bound then return g + W * h end
-if h == 0 then return true end
+return path
+end
+local step = dist[ck] + 1
+for _, d in ipairs(DNAME) do
+local nx, ny = c[1] + d[1], c[2] + d[2]
+if nx >= 1 and nx <= C and ny >= 1 and ny <= L then
+local k2 = key(nx, ny)
+local i = idxAt[k2]
+if prev[k2] == nil and (not i or step > m - i + 1) then prev[k2] = c dist[k2] = step q[#q + 1] = {nx, ny} end
+end
+end
+end
+end
+local body = {}
+for i = 1, n do body[i] = {corpo[i].x, corpo[i].y} end
+local head = corpo[1]
+local function firstStep(path) return path[1][1] - head.x, path[1][2] - head.y end
+if fruta then
+local path = bfs(head.x, head.y, fruta.x, fruta.y, body)
+if path and #path > 0 then
+local cells = {}
+for i = #path, 1, -1 do cells[#cells + 1] = path[i] end
+for i = 1, n do cells[#cells + 1] = body[i] end
+local nb = {}
+for i = 1, math.min(#cells, n + 1) do nb[i] = cells[i] end
+local nt = nb[#nb]
+if #nb >= 2 and bfs(nb[1][1], nb[1][2], nt[1], nt[2], nb) then return firstStep(path) end
+end
+end
+local tp = bfs(head.x, head.y, body[n][1], body[n][2], body)
+if tp and #tp > 0 then return firstStep(tp) end
+local idxAt = {}
+for i = 1, n do idxAt[key(body[i][1], body[i][2])] = true end
+local best, bd = -1, nil
+for _, d in ipairs(DNAME) do
+local nx, ny = head.x + d[1], head.y + d[2]
+if nx >= 1 and nx <= C and ny >= 1 and ny <= L and not idxAt[key(nx, ny)] then
+local seen, st, area = {[key(nx, ny)] = true}, {{nx, ny}}, 0
+while #st > 0 do
+local c = table.remove(st)
+area = area + 1
+for _, e in ipairs(DNAME) do
+local ax, ay = c[1] + e[1], c[2] + e[2]
+local k = key(ax, ay)
+if ax >= 1 and ax <= C and ay >= 1 and ay <= L and not seen[k] and not idxAt[k] then seen[k] = true st[#st + 1] = {ax, ay} end
+end
+end
+if area > best then best, bd = area, d end
+end
+end
+if bd then return bd[1], bd[2] end
+return nil
+end
+local function snakeTick(S)
+local st = upState(S.jogo, {"corpo", "fruta", "dx", "dy", "fila"}, {"pontos", "passo"})
+if not st or #st.fila > 0 or not st.corpo[1] then return end
+if PH.snakeSt ~= st then PH.snakeSt, PH.snakeSig = st, nil end
+local h = st.corpo[1]
+local sig = h.x .. "," .. h.y .. "#" .. #st.corpo
+if PH.snakeSig == sig then return end
+local dx, dy = PH.snakeNext(st.corpo, st.fruta, 12, 14)
+PH.snakeSig = sig
+if not dx or (dx == st.dx and dy == st.dy) then return end
+for _, d in ipairs(DNAME) do if d[1] == dx and d[2] == dy then tecla(S, d[3]) end end
+end
+
+-- ---------- Pong (estado: eu/rival/x/y/vx/vy; toque(x) define o alvo da raquete) ----------
+function PH.pongTarget(st)
+local lo, hi = 0.025, 0.975
+local w = hi - lo
+local function refl(x)
+local k = math.floor((x - lo) / w)
+local u = (x - lo) - k * w
+if k % 2 == 1 then u = w - u end
+return lo + u, k % 2 == 1
+end
+local x, vx, fl = st.x, st.vx, false
+if st.vy <= 0 then
+x, fl = refl(x + vx * math.max(0, (st.y - 0.06) / -st.vy))
+if fl then vx = -vx end
+x, fl = refl(x + vx * (0.88 / (-st.vy + 0.04)))
+else
+x, fl = refl(x + vx * ((0.94 - st.y) / st.vy))
+end
+local side = st.rival < 0.5 and 1 or -1
+return math.clamp(x - side * 0.08, 0.12, 0.88)
+end
+local function pongTick(S)
+local st = upState(S.jogo, {"eu", "rival", "x", "y", "vx", "vy"}, {"passo", "nova"})
+if not st then return end
+local tg = PH.pongTarget(st)
+if not PH.pongLast or math.abs(tg - PH.pongLast) > 0.008 then
+PH.pongLast = tg
+pcall(S.jogo.toque, 12 + tg * 376)
+end
+end
+
+-- ---------- Flappy (Voo: y/vy/troncos/voando; toque = bater asa) ----------
+function PH.flapWant(st, now, last)
+if not st.voando then return true end
+if now - last < 0.05 then return false end
+local PESO, PULO, VEL, LARGO, BICHO, X, VAO, CHAO = 1.05, -0.42, 0.22, 0.13, 0.1, 0.28, 0.32, 0.9
+local sp = math.clamp(((st.pontos or 0) - 180) / 70, 0, 1) * 2.5 + 1
+local mid, nearest = 0.45, nil
+for _, tr in ipairs(st.troncos) do
+if tr.x + LARGO / 2 > X - 0.03 and (not nearest or tr.x < nearest.x) then nearest = tr end
+end
+if nearest then mid = nearest.meio end
+-- tenta manter um nível c: bate asa quando passaria dele; devolve em que passo bate em algo e se bateu asa no passo 0
+local function sim(c)
+local y, vy, dt = st.y, st.vy, 0.02
+local first = false
+for i = 0, 79 do
+local flap = (y + vy * 0.12) > c and vy > -0.12
+if i == 0 then first = flap end
+if flap then vy = PULO end
+vy = vy + PESO * dt
+y = y + vy * dt
+if y < 0 then y, vy = 0, 0 end
+if y >= CHAO - 0.03 then return i, first end
+local tt = (i + 1) * dt
+for _, tr in ipairs(st.troncos) do
+local tx = tr.x - VEL * sp * tt
+if math.abs(tx - X) < BICHO * 0.45 + LARGO / 2 + 0.01 and math.abs(y - tr.meio) > VAO / 2 - 0.03 then return i, first end
+end
+end
+return 80, first
+end
+local bestS, bestD, bestFlap = -1, 9, false
+for k = 0, 14 do
+local c = 0.12 + k * 0.05
+local s, f = sim(c)
+local d = math.abs(c - mid)
+if s > bestS or (s == bestS and d < bestD) then bestS, bestD, bestFlap = s, d, f end
+end
+return bestFlap
+end
+local function flapTick(S)
+local st = upState(S.jogo, {"y", "vy", "troncos", "voando", "falta"}, {"pontos", "tecla"})
+if not st then return end
+local now = os.clock()
+if PH.flapWant(st, now, PH.flapAt or 0) then
+PH.flapAt = now
+pcall(S.jogo.toque)
+end
+end
+
+-- ---------- Memória (cartas conhecidas no estado; toque(x,y) vira a carta) ----------
+local function cardXY(i) return 16 + ((i - 1) % 4) * 92 + 40, 146 + math.floor((i - 1) / 4) * 106 + 50 end
+local function memoryTick(S)
+local st = upState(S.jogo, {"cartas", "aberta", "achada", "jogadas", "pares"}, {"passo", "nova"})
+if not st or #st.cartas < 2 then task.wait(0.2) return end
+local function tap(i)
+local x, y = cardXY(i)
+pcall(S.jogo.toque, x, y)
+end
+local function wait(cond, tmax)
+local t0 = os.clock()
+while os.clock() - t0 < tmax and running(S, "memory") do
+if cond() then return true end
+task.wait(0.03)
+end
+return cond()
+end
+if st.espera then wait(function() return not st.espera end, 2) end
+if st.primeira then
+for j, c in ipairs(st.cartas) do
+if j ~= st.primeira and c == st.cartas[st.primeira] and not st.achada[j] then
+tap(j)
+wait(function() return st.achada[j] end, 1.5)
+break
+end
+end
+end
+local seen = {}
+for i, c in ipairs(st.cartas) do
+if not st.achada[i] and not seen[i] then
+local j
+for k = i + 1, #st.cartas do if st.cartas[k] == c and not st.achada[k] then j = k break end end
+if j then
+seen[j] = true
+if not running(S, "memory") then return end
+tap(i)
+wait(function() return st.aberta[i] end, 1)
+task.wait(0.3)
+tap(j)
+if not wait(function() return st.achada[j] end, 1.5) then task.wait(0.4) end
+task.wait(0.35)
+end
+end
+end
+task.wait(0.2)
+end
+
+-- ---------- Slide 15 (casas[1..16], 0 = vazio; resolve com IDA* ponderado e toca nas peças) ----------
+function PH.slideSolve(casas)
+local b = {}
+for i = 1, 16 do b[i] = casas[i] or 0 end
+local md, nb = {}, {}
+for t = 1, 15 do
+md[t] = {}
+for p = 1, 16 do md[t][p] = math.abs(math.floor((p - 1) / 4) - math.floor((t - 1) / 4)) + math.abs((p - 1) % 4 - (t - 1) % 4) end
+end
+for p = 1, 16 do
+local r, c, l = math.floor((p - 1) / 4), (p - 1) % 4, {}
+if r > 0 then l[#l + 1] = p - 4 end
+if r < 3 then l[#l + 1] = p + 4 end
+if c > 0 then l[#l + 1] = p - 1 end
+if c < 3 then l[#l + 1] = p + 1 end
+nb[p] = l
+end
+local blank, h0 = 16, 0
+for p = 1, 16 do
+if b[p] == 0 then blank = p else h0 = h0 + md[b[p]][p] end
+end
+local path, nodes, limit, bound, w, solLen = {}, 0, 0, 0, 1, 0
+local function dfs(g, h, bl, prev)
 nodes = nodes + 1
-if nodes % 1024 == 0 then
-if os.clock() - tY > 0.03 then task.wait() tY = os.clock() end
-if os.clock() - tStart > limit then return false end
-end
-local br, bc = math.floor((blank - 1) / N), (blank - 1) % N
-local mn = math.huge
-for d = 1, 4 do
-if d ~= OPP[last] then
-local nr, nc = br + DR[d], bc + DC[d]
-if nr >= 0 and nr < N and nc >= 0 and nc < N then
-local ni = nr * N + nc + 1
-local t = bd[ni]
-local oldd = math.abs(nr - gr[t]) + math.abs(nc - gc[t])
-local newd = math.abs(br - gr[t]) + math.abs(bc - gc[t])
-bd[blank], bd[ni] = t, 0
-local ob = blank
-blank = ni
-h = h + newd - oldd
-path[g + 1] = t
-local r = search(g + 1, bound, d)
-h = h - (newd - oldd)
-blank = ob
-bd[ni], bd[ob] = t, 0
+if nodes > limit then return nil end
+local f = g + w * h
+if f > bound then return f end
+if h == 0 then solLen = g return true end
+local minf, l = math.huge, nb[bl]
+for i = 1, #l do
+local p = l[i]
+if p ~= prev then
+local t = b[p]
+b[bl] = t b[p] = 0
+path[g + 1] = p
+local r = dfs(g + 1, h - md[t][p] + md[t][bl], p, bl)
+b[p] = t b[bl] = 0
 if r == true then return true end
-if r == false then return false end
-if r < mn then mn = r end
+if r == nil then return nil end
+if r < minf then minf = r end
 end
 end
+return minf
 end
-return mn
-end
-local bound = W * h
+for _, cfg in ipairs({{1.6, 400000}, {2.5, 400000}, {4, 600000}, {9, 3000000}}) do
+w, limit, nodes = cfg[1], cfg[2], 0
+bound = w * h0
 while true do
-local r = search(0, bound, 0)
+local r = dfs(0, h0, blank, 0)
 if r == true then
 local out = {}
-for i = 1, #path do
-if path[i] == nil then break end
-out[#out + 1] = path[i]
-end
+for i = 1, solLen do out[i] = path[i] end
 return out
 end
-if r == false or r == math.huge then return nil end
+if r == nil or r == math.huge then break end
 bound = r
 end
 end
-local function readBoard(grid)
-local tiles = {}
-for _, t in ipairs(grid:GetChildren()) do
-if t:IsA("GuiButton") and t.Visible then
-local n = tonumber(string.match(t.Text or "", "%d+"))
-if n then tiles[#tiles + 1] = {n = n, o = t} end
 end
-end
-local N = math.floor(math.sqrt(#tiles + 1) + 0.5)
-if N < 2 or N * N - 1 ~= #tiles then return end
-local gp, gs = grid.AbsolutePosition, grid.AbsoluteSize
-local cw = gs.X / N
-local bd, byNum = {}, {}
-for i = 1, N * N do bd[i] = 0 end
-for _, t in ipairs(tiles) do
-local c = t.o.AbsolutePosition + t.o.AbsoluteSize / 2
-local col = math.clamp(math.floor((c.X - gp.X) / cw), 0, N - 1)
-local row = math.clamp(math.floor((c.Y - gp.Y) / cw), 0, N - 1)
-bd[row * N + col + 1] = t.n
-byNum[t.n] = t.o
-end
-return bd, N, byNum
-end
-local function slideStep()
-local b = ensureOpen("SlideApp", "BaseSlide")
-if not b then return end
-local grid = b:FindFirstChild("Grid")
-if not grid then return end
-local bd, N, byNum = readBoard(grid)
-if not bd then return end
-local solved = true
-for i = 1, N * N - 1 do if bd[i] ~= i then solved = false break end end
-if solved then return end
-local moves
-for _, cfg in ipairs({{1.8, 6}, {3, 8}, {6, 12}}) do 
-if not A.on.slide or not shown(b) then return end
-moves = solvePuzzle(table.clone(bd), N, cfg[1], cfg[2])
-if moves then break end
-end
-if not moves then Toast("Auto: Slide 15", "Não consegui resolver este tabuleiro") task.wait(3) return end
-for _, num in ipairs(moves) do
-if not A.on.slide or not shown(b) then return end
-local t = byNum[num]
-if not (t and t.Parent) then return end
-local p0 = t.AbsolutePosition
-press(t)
+local function slideTick(S)
+local st = upState(S.jogo, {"vazio", "casas", "jogadas"}, {"tecla", "nova"})
+if not st then return end
+local plan = PH.slideSolve(st.casas)
+if not plan then Toast("Auto: Slide 15", "Não consegui resolver este tabuleiro") task.wait(3) return end
+for _, p in ipairs(plan) do
+if not running(S, "slide") then return end
+local x, y = 65 + ((p - 1) % 4) * 90, 201 + math.floor((p - 1) / 4) * 90
+pcall(S.jogo.toque, x, y)
+pcall(S.jogo.solta)
 local t0 = os.clock()
-while (t.AbsolutePosition - p0).Magnitude < 1 and os.clock() - t0 < 0.7 do task.wait() end
-local moved = (t.AbsolutePosition - p0).Magnitude >= 1
-if not moved then return end 
-end
-end
-
-
-local function greenish(c) return c.G > c.R * 1.15 and c.G > c.B * 1.15 end
-local function flappyStep()
-local b = ensureOpen("FlappyApp", "BaseFlappy")
-if not b then return end
-local area = b:FindFirstChild("GameArea")
-local tapBtn = area and area:FindFirstChild("TapOverlay") or b:FindFirstChild("TapButton")
-if not area then return end
-local ap, asz = area.AbsolutePosition, area.AbsoluteSize
-local bird, pipes = nil, {}
-for _, d in ipairs(area:GetDescendants()) do
-if d:IsA("GuiObject") and d.Visible and d.Name ~= "Ground" and d.Name ~= "Grass" and d.Name ~= "TapOverlay" and d.AbsoluteSize.X > 2 then
-local sz = d.AbsoluteSize
-if (d:IsA("Frame") and greenish(d.BackgroundColor3) and d.BackgroundTransparency < 0.5 and sz.X < asz.X * 0.35) then
-pipes[#pipes + 1] = d
-elseif not d:IsA("GuiButton") and not d:IsA("TextLabel") and sz.X < asz.X * 0.16 and sz.X > asz.X * 0.025
-and not (d:IsA("Frame") and greenish(d.BackgroundColor3)) then
-local cx = d.AbsolutePosition.X + sz.X / 2
-if cx < ap.X + asz.X * 0.5 then
-if not bird or math.abs(cx - (ap.X + asz.X * 0.25)) < math.abs(bird.AbsolutePosition.X + bird.AbsoluteSize.X / 2 - (ap.X + asz.X * 0.25)) then bird = d end
-end
-end
-end
-end
-if not bird then return end
-local F = A.flap or {last = 0, y = nil, t = 0, moved = os.clock()}
-A.flap = F
-local now = os.clock()
-local by = bird.AbsolutePosition.Y + bird.AbsoluteSize.Y / 2
-local bx = bird.AbsolutePosition.X + bird.AbsoluteSize.X
-local vy = 0
-if F.y and now > F.t then vy = (by - F.y) / (now - F.t) end
-if F.y and math.abs(by - F.y) > 0.5 then F.moved = now end
-F.y, F.t = by, now
-
-local nearest = math.huge
-for _, p in ipairs(pipes) do
-local r = p.AbsolutePosition.X + p.AbsoluteSize.X
-if r > bird.AbsolutePosition.X and p.AbsolutePosition.X < nearest then nearest = p.AbsolutePosition.X end
-end
-local gapTop, gapBot
-local mid = ap.Y + asz.Y * 0.45
-for _, p in ipairs(pipes) do
-local r = p.AbsolutePosition.X + p.AbsoluteSize.X
-if r > bird.AbsolutePosition.X and math.abs(p.AbsolutePosition.X - nearest) < asz.X * 0.12 then
-local top, bot = p.AbsolutePosition.Y, p.AbsolutePosition.Y + p.AbsoluteSize.Y
-if (top + bot) / 2 < mid then gapTop = math.max(gapTop or -math.huge, bot)
-else gapBot = math.min(gapBot or math.huge, top) end
-end
-end
-local target
-if gapTop and gapBot then target = (gapTop + gapBot) / 2 + (gapBot - gapTop) * 0.18
-else target = ap.Y + asz.Y * 0.5 end
-local look = 0.11 
-local need = (by + math.max(vy, 0) * look) > target and vy > -asz.Y * 0.15
-if gapTop and gapBot and by > gapBot - asz.Y * 0.06 then need = true end 
-if now - F.moved > 1.2 then need = true end
-if need and now - F.last > 0.2 then
-F.last = now
-if now - F.moved > 1.2 then F.moved = now end
-press(tapBtn)
-elseif not gapTop and now - F.last > 1.5 then
-F.last = now
-press(tapBtn) 
-end
-A.restartIfOver(b)
-end
-A.cleanup.flap = function() A.flap = nil end
-
-
-local function tapTargets(targets, perStep)
-local n = 0
-for _, o in ipairs(targets) do
-local last = A.tapped[o]
-if not last or os.clock() - last > 0.25 then
-A.tapped[o] = os.clock()
-if o:IsA("GuiButton") then press(o) else vimClick(o) end
-n = n + 1
-if n >= perStep then break end
-end
-end
-end
-local function isUiThing(o)
-return o:IsA("UICorner") or o:IsA("UIStroke") or o:IsA("UIGradient") or o:IsA("UIScale") or o:IsA("UIAspectRatioConstraint") or o:IsA("UIListLayout") or o:IsA("UIPadding")
-end
-local function whackStep()
-local b = ensureOpen("WhackApp", "BaseWhack")
-if not b then return end
-local area = b:FindFirstChild("GameArea")
-if not area then return end
-local targets = {}
-for _, d in ipairs(area:GetDescendants()) do
-if d:IsA("GuiObject") and d.Visible and d.AbsoluteSize.X > 4 and not string.find(d.Name, "^Hole_") and not string.find(d.Name, "^Ring_") and not string.find(d.Name, "^Tuft_") then
-local isMole = d:IsA("GuiButton") or (d.Parent and string.find(d.Parent.Name, "^Hole_"))
-if isMole and d:IsDescendantOf(area) and A.liveTarget(d, area) and not A.badTarget(d) then targets[#targets + 1] = d end
-end
-end
-tapTargets(targets, 10)
-if #targets == 0 then A.restartIfOver(b) end
-end
-
-
-local function bubbleStep()
-local b = ensureOpen("BubbleApp", "BaseBubble")
-if not b then return end
-local area = b:FindFirstChild("GameArea")
-if not area then return end
-local targets = {}
-for _, d in ipairs(area:GetChildren()) do
-if d:IsA("GuiObject") and d.Visible and d.AbsoluteSize.X > 4 and not string.find(d.Name, "^DecoBubble") and A.liveTarget(d, area) and not A.badTarget(d) then targets[#targets + 1] = d end
-end
-table.sort(targets, function(x, y) return x.AbsolutePosition.Y < y.AbsolutePosition.Y end) 
-tapTargets(targets, 16)
-if #targets == 0 then A.restartIfOver(b) end
-end
-
-
-local function cardSig(c)
-local parts = {}
-local function add(o)
-local t = ""
-if o:IsA("TextLabel") or o:IsA("TextButton") then t = t .. "T" .. o.Text .. math.floor(o.TextTransparency * 10) end
-if o:IsA("ImageLabel") or o:IsA("ImageButton") then t = t .. "I" .. o.Image .. math.floor(o.ImageTransparency * 10) end
-if o:IsA("GuiObject") then
-local bc = o.BackgroundColor3
-t = t .. "B" .. math.floor(bc.R * 255) .. "," .. math.floor(bc.G * 255) .. "," .. math.floor(bc.B * 255) .. math.floor(o.BackgroundTransparency * 10) .. (o.Visible and "v" or "h")
-end
-parts[#parts + 1] = t
-end
-add(c)
-for _, d in ipairs(c:GetDescendants()) do
-if d:IsA("GuiObject") then add(d) end
-end
-return table.concat(parts, "|")
-end
-local function memoryStep()
-local b = ensureOpen("MemoryApp", "BaseMemory")
-if not b then return end
-local area = b:FindFirstChild("GameArea")
-if not area then return end
-local function getCards()
-local cards = {}
-for _, c in ipairs(area:GetDescendants()) do
-if c:IsA("GuiButton") and c.Visible and c.AbsoluteSize.X > 8 then cards[#cards + 1] = c end
-end
-table.sort(cards, function(x, y)
-local dy = x.AbsolutePosition.Y - y.AbsolutePosition.Y
-if math.abs(dy) > 4 then return dy < 0 end
-return x.AbsolutePosition.X < y.AbsolutePosition.X
-end)
-return cards
-end
-local cards = getCards()
-if #cards < 4 then return end
-
-local M = A.mem
-if not M or M.n ~= #cards then
-M = {seen = {}, matched = {}, count = 0, n = #cards}
-A.mem = M
-end
-local cnt, hidden, best = {}, nil, 0
-for _, c in ipairs(cards) do
-local sg = cardSig(c)
-cnt[sg] = (cnt[sg] or 0) + 1
-if cnt[sg] > best then best, hidden = cnt[sg], sg end
-end
-if best == #cards and M.count > 0 then
-M.seen, M.matched, M.count = {}, {}, 0 
-end
-if not M.hidden or best == #cards then M.hidden = hidden end
-local function cardAt(i) return getCards()[i] end
-local function sigAt(i) local c = cardAt(i) return c and cardSig(c) end
-local function isUp(i) local sg = sigAt(i) return sg ~= nil and sg ~= M.hidden end
-local function click(i) local c = cardAt(i) if c then press(c) end end
-local function flip(i)
-click(i)
-local t0 = os.clock()
+while st.vazio ~= p and os.clock() - t0 < 0.5 and running(S, "slide") do task.wait(0.02) end
+if st.vazio ~= p then return end
 task.wait(0.05)
-while not isUp(i) and os.clock() - t0 < 1.5 do task.wait() end
-if not isUp(i) then
-if os.clock() - (A.errAt.memnote or 0) > 10 then
-A.errAt.memnote = os.clock()
-Toast("Auto: Memória", "Cliquei na carta mas ela não virou")
 end
-return nil
+task.wait(0.3)
 end
-local last, stable = sigAt(i), 0
-while stable < 2 and os.clock() - t0 < 2.5 do
-task.wait(0.04)
-local now = sigAt(i)
-if now == last then stable = stable + 1 else last, stable = now, 0 end
-end
-if last and last ~= M.hidden then M.seen[i] = last return last end
-return nil
-end
-local function pair(i, j) M.matched[i], M.matched[j] = true, true M.count = M.count + 1 end
-local function waitHidden(i, j)
-local t0 = os.clock()
-while os.clock() - t0 < 3 and (isUp(i) or isUp(j)) do task.wait(0.04) end
-task.wait(0.08)
-end
-local list = {}
-for i = 1, #cards do if not M.matched[i] then list[#list + 1] = i end end
-if #list < 2 then return end
 
-for x = 1, #list do
-for y = x + 1, #list do
-local i, j = list[x], list[y]
-if M.seen[i] and M.seen[i] == M.seen[j] then
-click(i) task.wait(0.15) click(j)
-pair(i, j)
-task.wait(0.4)
-return
+-- ---------- Stroop (a cor da tinta da palavra manda; baldes 3x2) ----------
+local STROOP = {e2382f = 1, ["3fae3a"] = 2, ["2f78e0"] = 3, f7c81e = 4, ["9a45d1"] = 5, f5851f = 6}
+local function stroopTick(S)
+local lbl = PH.stroopLbl
+if not (lbl and lbl.Parent and lbl:IsDescendantOf(S.root)) then
+lbl = nil
+local bestA = -1
+for _, d in ipairs(S.root:GetDescendants()) do
+if d:IsA("TextLabel") and d.Visible then
+local c = d:GetAttribute("CorTexto")
+if type(c) == "string" and STROOP[string.lower(c)] then
+local a = d.AbsoluteSize.X * d.AbsoluteSize.Y
+if a > bestA then bestA, lbl = a, d end
 end
 end
 end
-local first
-for _, i in ipairs(list) do if not M.seen[i] then first = i break end end
-first = first or list[1]
-local s1 = flip(first)
-if not s1 then waitHidden(first, first) return end
-for _, j in ipairs(list) do
-if j ~= first and M.seen[j] == s1 then
-click(j) task.wait(0.15)
-pair(first, j)
-task.wait(0.4)
-return
+PH.stroopLbl = lbl
+end
+if not lbl then return end
+local hex = string.lower(tostring(lbl:GetAttribute("CorTexto")))
+local idx = STROOP[hex]
+if not idx then return end
+local key, now = lbl.Text .. "|" .. hex, os.clock()
+if key == PH.stroopKey and now - (PH.stroopAt or 0) < 0.7 then return end
+if now - (PH.stroopAt or 0) < 0.16 then return end
+PH.stroopKey, PH.stroopAt = key, now
+pcall(S.jogo.toque, 76 + ((idx - 1) % 3) * 124, 500 + math.floor((idx - 1) / 3) * 140)
+end
+
+-- ---------- Simon Diz (sequência fica no estado do jogo; 4 notas em 2x2) ----------
+local SIMON_XY = {{104, 324}, {296, 324}, {104, 508}, {296, 508}}
+local function simonTick(S)
+local seq, phase
+for _, v in pairs(ups(S.jogo.passo)) do
+if type(v) == "string" and (v == "toca" or v == "vez" or v == "entre" or v == "fim") then phase = v
+elseif type(v) == "table" and #v >= 1 then
+local ok, n = true, 0
+for k, x in pairs(v) do n = n + 1 if type(k) ~= "number" or type(x) ~= "number" or x < 1 or x > 4 then ok = false break end end
+if ok and n == #v then seq = v end
 end
 end
-local second
-for _, j in ipairs(list) do if j ~= first and not M.seen[j] then second = j break end end
-if not second then return end
-local s2 = flip(second)
-if s2 and s2 == s1 then
-pair(first, second)
-task.wait(0.4)
-else
-waitHidden(first, second)
+if not (seq and phase) then return end
+if phase ~= "vez" then PH.simonIdx = 1 return end
+PH.simonIdx = PH.simonIdx or 1
+local now = os.clock()
+if now < (PH.simonNext or 0) then return end
+local i = PH.simonIdx
+local note = seq[i]
+if not note then return end
+if #seq >= (A.simonCap or 50) and i == 1 then note = note % 4 + 1 end
+PH.simonNext = now + 0.4
+PH.simonIdx = i + 1
+local p = SIMON_XY[note]
+pcall(S.jogo.toque, p[1], p[2])
+end
+
+-- ---------- Whack (acha o buraco com bicho visível e toca nele) ----------
+local function whackTick(S)
+if not S.tela then return end
+local sc = S.escala and S.escala.Scale or 1
+local o = S.tela.AbsolutePosition
+local now = os.clock()
+for _, d in ipairs(S.root:GetDescendants()) do
+if d:IsA("Frame") and d.ClipsDescendants and d.Visible then
+local sz = d.AbsoluteSize
+if math.abs(sz.X / sc - 120) < 3 and math.abs(sz.Y / sc - 108) < 3 then
+local live = false
+for _, c in ipairs(d:GetChildren()) do if c:IsA("GuiObject") and c.Visible then live = true break end end
+if live and now > (PH.whackAt[d] or 0) then
+PH.whackAt[d] = now + 0.45
+local cx, cy = d.AbsolutePosition.X + sz.X / 2, d.AbsolutePosition.Y + sz.Y / 2
+pcall(S.jogo.toque, (cx - o.X) / sc, (cy - o.Y) / sc + 40)
 end
 end
-A.cleanup.memory = function() A.mem = nil end
+end
+end
+end
+
+-- ---------- Bubble (lista de bolhas fica no estado; toque(x,y) estoura) ----------
+local function bubbleTick(S)
+local n = 0
+for _, v in pairs(ups(S.jogo.toque)) do
+if type(v) == "table" then
+for _, e in ipairs(v) do
+if type(e) == "table" and type(e.px) == "number" and type(e.py) == "number" and typeof(e.f) == "Instance" and e.f.Visible and e.py > 130 and e.py < 650 then
+pcall(S.jogo.toque, e.px, e.py)
+n = n + 1
+if n >= 3 then return end
+end
+end
+end
+end
+end
 
 
 local RS = game:GetService("ReplicatedStorage")
@@ -6158,8 +6007,8 @@ end
 A.cleanup.fish = function() A.fish = nil end
 
 
-local STEPS = {snake = {snakeStep, 0}, pong = {pongStep, 0}, stroop = {stroopStep, 0}, sim = {simonStep, 0},
-slide = {slideStep, 0.15}, memory = {memoryStep, 0}, flap = {flappyStep, 0}, fish = {fishStep, 0}, whack = {whackStep, 0}, bubble = {bubbleStep, 0}}
+local STEPS = {snake = {phoneStep("snake", snakeTick), 0}, pong = {phoneStep("pong", pongTick), 0}, stroop = {phoneStep("stroop", stroopTick), 0}, sim = {phoneStep("sim", simonTick), 0},
+slide = {phoneStep("slide", slideTick), 0}, memory = {phoneStep("memory", memoryTick), 0}, flap = {phoneStep("flap", flapTick), 0}, fish = {fishStep, 0}, whack = {phoneStep("whack", whackTick), 0}, bubble = {phoneStep("bubble", bubbleTick), 0}}
 local NAMES = {snake = "Snake", pong = "Pong", stroop = "Stroop", sim = "Simon Diz", slide = "Slide 15", memory = "Memória", flap = "Flappy", fish = "Pesca automática", whack = "Caça-toupeira", bubble = "Bubble Pop"}
 local function start(key)
 if A.running[key] then return end
@@ -6188,9 +6037,7 @@ if v then start(key) end
 end)
 end
 Lib.Section(pg, "Jogos do celular")
-do 
-local BASES = {snake = "BaseSnake", pong = "BasePong", stroop = "BaseStroop", sim = "BaseSimon", slide = "BaseSlide", memory = "BaseMemory",
-flap = "BaseFlappy", whack = "BaseWhack", bubble = "BaseBubble"}
+do
 local mine = {}
 Lib.Toggle(pg, "Jogar o jogo aberto", "Liga sozinho o bot do jogo que estiver aberto no celular", false, function(v)
 A.autoAll = v
@@ -6200,14 +6047,14 @@ return
 end
 task.spawn(function()
 while A.autoAll and not Reg.unloading do
-for key, bn in pairs(BASES) do
-local ok = pcall(function()
-local b = base(bn)
-local isOpen = b ~= nil and shown(b)
-if isOpen and not A.on[key] then A.on[key] = true mine[key] = true start(key)
-elseif not isOpen and mine[key] then A.on[key] = false mine[key] = nil end
-end)
+pcall(function()
+local S = liveSession(nil)
+local openKey = S and KEYOF[S.nome]
+if openKey and not A.on[openKey] then A.on[openKey] = true mine[openKey] = true start(openKey) end
+for k in pairs(mine) do
+if k ~= openKey then A.on[k] = false mine[k] = nil end
 end
+end)
 task.wait(0.3)
 end
 end)
