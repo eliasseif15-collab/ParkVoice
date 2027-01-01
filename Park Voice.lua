@@ -51,7 +51,7 @@ end
 local CONFIG = {
 	ToggleKey = Enum.KeyCode.P,
 	Title = "Park Voice",
-	Tabs = { "Início", "Jogador", "Jogadores", "Ilhas", "Auto", "Configurações" },
+	Tabs = { "Início", "Jogador", "Jogadores", "Ilhas", "Auto", "Tags", "Configurações" },
 	Width = 640,
 	Height = 440,
 	StartOpen = true,
@@ -538,7 +538,7 @@ tabPadding.PaddingBottom = UDim.new(0, 8)
 tabPadding.Parent = tabList
 
 local tabLayout = Instance.new("UIListLayout")
-tabLayout.Padding = UDim.new(0, 8)
+tabLayout.Padding = UDim.new(0, 5)
 tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
 tabLayout.Parent = tabList
 
@@ -684,7 +684,7 @@ for order, name in ipairs(CONFIG.Tabs) do
 	local button = Instance.new("TextButton")
 	button.Name = "Tab_" .. name
 	button.LayoutOrder = order
-	button.Size = UDim2.new(1, 0, 0, 44)
+	button.Size = UDim2.new(1, 0, 0, 36)
 	button.BackgroundColor3 = THEME.Green
 	button.BorderSizePixel = 0
 	button.AutoButtonColor = false
@@ -3749,6 +3749,550 @@ do
 			end
 		end)()
 
+		-- ---------- Interação instantânea (o que pede para segurar a tecla passa a valer com um toque) ----------
+		-- No Park Voice banco, sinuca, loja etc. são ProximityPrompt com HoldDuration 0.3 a 0.5 s (lido dos dumps).
+		;(function()
+			local Prompts = game:GetService("ProximityPromptService")
+			local instOn = false
+			local original = setmetatable({}, { __mode = "k" }) -- [prompt] = HoldDuration do jogo
+			local function zero(prompt)
+				pcall(function()
+					if prompt.HoldDuration > 0 then
+						original[prompt] = prompt.HoldDuration
+						prompt.HoldDuration = 0
+					end
+				end)
+			end
+			-- prompt novo, ou que o servidor devolveu ao tempo normal
+			track(Prompts.PromptShown:Connect(function(prompt)
+				if instOn then
+					zero(prompt)
+				end
+			end))
+			-- se ainda assim começou a pedir para segurar, dispara na hora
+			track(Prompts.PromptButtonHoldBegan:Connect(function(prompt)
+				if instOn and typeof(fireproximityprompt) == "function" then
+					pcall(fireproximityprompt, prompt)
+				end
+			end))
+			surfaces.setInstant = function(value)
+				if instOn == value then
+					return
+				end
+				instOn = value
+				if value then
+					task.spawn(function()
+						for index, item in ipairs(workspace:GetDescendants()) do
+							if not instOn then
+								return
+							end
+							if item:IsA("ProximityPrompt") then
+								zero(item)
+							end
+							if index % 4000 == 0 then
+								task.wait()
+							end
+						end
+					end)
+				else
+					for prompt, hold in pairs(original) do
+						pcall(function()
+							prompt.HoldDuration = hold
+						end)
+					end
+					original = setmetatable({}, { __mode = "k" })
+				end
+			end
+		end)()
+
+		-- ---------- Anti force (você continua em pé e andando; só o seu teclado move você) ----------
+		-- Durante um golpe o painel assume o deslocamento: soma à última posição apenas o passo que você está pedindo
+		-- (MoveDirection), barra em parede, e descarta todo o resto. Também levanta quem foi sentado sem banco ou derrubado.
+		-- No golpe forte quem move é o servidor: aí a posição certa fica guardada e vale assim que ele devolve o controle.
+		;(function()
+			local FORCE = { -- limites NÃO calibrados no jogo; aumente se agir sem motivo
+				SpeedMul = 1.5, SpeedAdd = 14, -- studs/s na horizontal: WalkSpeed * Mul + Add
+				KickMul = 1.2, KickAdd = 8, -- ganho num único quadro que já conta como empurrão
+				PushMul = 0.4, PushAdd = 3, -- velocidade que o seu andar não explica...
+				PushTime = 0.25, -- ...por este tempo já é empurrão
+				UpMul = 1.25, UpAdd = 25, -- studs/s para cima, sobre a velocidade do pulo (cair nunca conta)
+				Spin = 45, -- rad/s
+				Hold = 0.5, -- segundos de proteção depois do último sinal do golpe
+				GiveUp = 15, -- segundos esperando o servidor devolver o controle
+				OwnTool = 1.2, -- segundos depois de usar um item seu em que a velocidade é dele, não golpe
+				SitGrace = 0.08, -- espera o banco aparecer antes de achar que te sentaram à força
+				PartSpeed = 45, -- objeto solto mais rápido que isso deixa de bater em você
+				PartRadius = 18, PlayerRadius = 45,
+			}
+			-- atributos do próprio jogo (lidos dos dumps): nesses casos quem move você é uma função que você usou
+			local PLAYER_FLAGS = { "Flying", "FlyingActive", "RidingPet", "ResurgenceActive" }
+			local CHAR_FLAGS = { "CarriedBy", "CarryingTarget", "TimelessRewinding" }
+			-- itens de locomoção na sua mão: a velocidade é sua (pedaços de nome, em minúsculas)
+			local RIDES = { "scooter", "skate", "pogo", "odm", "flight", "homelander", "cannon", "saiyan", "train" }
+			local MOVERS = {
+				BodyVelocity = true, BodyForce = true, BodyThrust = true, BodyPosition = true, BodyGyro = true,
+				BodyAngularVelocity = true, RocketPropulsion = true, LinearVelocity = true, VectorForce = true, LineForce = true,
+				AngularVelocity = true, Torque = true, AlignPosition = true, AlignOrientation = true,
+			}
+			local State = Enum.HumanoidStateType
+			local DOWN = { [State.Physics] = true, [State.Ragdoll] = true, [State.FallingDown] = true, [State.PlatformStanding] = true }
+			local BLOCKED = { State.FallingDown, State.Ragdoll, State.Physics }
+			local ZERO = Vector3.new(0, 0, 0)
+			local forceOn = false
+			local safe, lastFlat = nil, ZERO
+			local event = nil -- golpe em andamento: { pos, yaw, start, last, standAt, jointsAt }
+			local newMovers = {} -- [instância] = instante em que entrou no personagem
+			local newJoints = {} -- juntas de boneco mole colocadas há pouco
+			local softened = {} -- [peça] = instante para devolver a colisão
+			local otherParts, otherAt = {}, 0
+			local nextScan = 0
+			local charConns, watched, stateHum = {}, nil, nil
+			local toolAt, jointAt, batAt, promptAt = -100, -100, -100, -100
+			local pushSince, sitSince, sitAllowed = nil, nil, false
+
+			local function setState(hum, state, enabled)
+				pcall(function()
+					hum:SetStateEnabled(state, enabled)
+				end)
+			end
+			local function finish()
+				if event and stateHum then
+					setState(stateHum, State.Seated, true)
+				end
+				event = nil
+			end
+			local function forget()
+				finish()
+				safe, lastFlat, pushSince, sitSince = nil, ZERO, nil, nil
+			end
+			local function unwatch()
+				for _, conn in ipairs(charConns) do
+					conn:Disconnect()
+				end
+				charConns = {}
+				if stateHum and stateHum.Parent then
+					for _, state in ipairs(BLOCKED) do
+						setState(stateHum, state, true)
+					end
+				end
+				watched, stateHum = nil, nil
+				newMovers, newJoints = {}, {}
+			end
+			local function watch(character, hum)
+				forget()
+				unwatch()
+				watched, stateHum = character, hum
+				for _, state in ipairs(BLOCKED) do
+					setState(hum, state, false)
+				end
+				local function tool(item)
+					if item:IsA("Tool") then
+						charConns[#charConns + 1] = item.Activated:Connect(function()
+							toolAt = os.clock()
+						end)
+					end
+				end
+				for _, item in ipairs(character:GetChildren()) do
+					tool(item)
+				end
+				charConns[#charConns + 1] = character.ChildAdded:Connect(tool)
+				charConns[#charConns + 1] = character.DescendantAdded:Connect(function(item)
+					local class = item.ClassName
+					if class == "BallSocketConstraint" then
+						jointAt = os.clock()
+						newJoints[item] = jointAt
+					elseif MOVERS[class] and string.sub(item.Name, 1, 2) ~= "PV" then
+						newMovers[item] = os.clock()
+					end
+				end)
+			end
+			-- banco que pertence a outro jogador (item dele) não conta como sentar por vontade própria
+			local function forcedSeat(seat)
+				for _, player in ipairs(Players:GetPlayers()) do
+					if player ~= LocalPlayer and player.Character and seat:IsDescendantOf(player.Character) then
+						return true
+					end
+				end
+				return false
+			end
+			local function exempt(character, hum)
+				if on.fly or SP.on or tripOn or hum.Health <= 0 or (hum.SeatPart and not forcedSeat(hum.SeatPart)) then
+					return true
+				end
+				for _, name in ipairs(PLAYER_FLAGS) do
+					if LocalPlayer:GetAttribute(name) then
+						return true
+					end
+				end
+				for _, name in ipairs(CHAR_FLAGS) do
+					if character:GetAttribute(name) then
+						return true
+					end
+				end
+				return false
+			end
+			local function riding(character)
+				local tool = character:FindFirstChildOfClass("Tool")
+				local name = tool and string.lower(tool.Name)
+				for _, piece in ipairs(name and RIDES or {}) do
+					if string.find(name, piece, 1, true) then
+						return true
+					end
+				end
+				return false
+			end
+			local function jumpSpeed(hum)
+				if hum.UseJumpPower then
+					return hum.JumpPower
+				end
+				return math.sqrt(math.max(0, 2 * workspace.Gravity * hum.JumpHeight))
+			end
+			-- ReceiveAge é 0 quando quem simula a peça é este cliente; maior que 0 = o servidor (ou outro) está movendo
+			local function mine(root)
+				return root.ReceiveAge == 0
+			end
+			local function rayParams()
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				local skip = {}
+				for _, player in ipairs(Players:GetPlayers()) do
+					if player.Character then
+						skip[#skip + 1] = player.Character
+					end
+				end
+				params.FilterDescendantsInstances = skip
+				params.RespectCanCollide = true
+				return params
+			end
+			local function footOf(root, hum)
+				return root.Size.Y / 2 + (hum.HipHeight > 0 and hum.HipHeight or 2)
+			end
+
+			-- taco de beisebol: o servidor avisa quem levou a tacada, antes mesmo de a velocidade mudar
+			task.spawn(function()
+				local ok, remote = pcall(function()
+					return game:GetService("ReplicatedStorage").Shared.Remotes.BaseballVFX
+				end)
+				if ok and remote then
+					track(remote.OnClientEvent:Connect(function(kind, _, target)
+						if kind == "Hit" and target ~= nil and target == LocalPlayer.Character then
+							batAt = os.clock()
+						end
+					end))
+				end
+			end)
+			track(game:GetService("ProximityPromptService").PromptTriggered:Connect(function(_, player)
+				if player == nil or player == LocalPlayer then
+					promptAt = os.clock()
+				end
+			end))
+
+			-- sentado sem banco e sem ter pedido
+			local function forcedSit(hum, now)
+				if not hum.Sit then
+					sitSince, sitAllowed = nil, false
+					return false
+				end
+				if not sitSince then
+					sitSince = now
+					sitAllowed = now - promptAt < 1.5 or now - toolAt < FORCE.OwnTool
+				end
+				return not sitAllowed and (event ~= nil or now - sitSince >= FORCE.SitGrace)
+			end
+
+			local function readHit(character, root, hum, now, owned)
+				local v = root.AssemblyLinearVelocity
+				local flat = Vector3.new(v.X, 0, v.Z)
+				local walk = math.max(hum.WalkSpeed, 16)
+				local low = walk * 1.15 + 4
+				if now - batAt < 0.4 or forcedSit(hum, now) then
+					return true, flat
+				end
+				-- derrubado por alguém: o servidor assumiu o corpo ou colocou juntas de boneco mole
+				if (hum.PlatformStand or DOWN[hum:GetState()]) and (not owned or now - jointAt < 3) then
+					return true, flat
+				end
+				if not owned then
+					return flat.Magnitude > low or v.Y > jumpSpeed(hum) * 1.1, flat
+				end
+				if now - toolAt < FORCE.OwnTool or riding(character) then
+					pushSince = nil
+					return false, flat
+				end
+				local move = hum.MoveDirection
+				if move.Magnitude < 0.05 and not event and flat.Magnitude <= low then
+					-- os bots do painel andam com MoveTo: indo para o destino deles, a velocidade é sua
+					local way = hum.WalkToPoint - root.Position
+					way = Vector3.new(way.X, 0, way.Z)
+					if way.Magnitude > 0.5 and flat.Magnitude > 0.5 and flat.Unit:Dot(way.Unit) > 0.85 then
+						move = flat.Unit
+					end
+				end
+				local strange = flat - Vector3.new(move.X, 0, move.Z) * hum.WalkSpeed
+				if strange.Magnitude > walk * FORCE.PushMul + FORCE.PushAdd then
+					-- em cima de barco, esteira ou carrossel a velocidade do chão não é golpe
+					local under = workspace:Raycast(root.Position, Vector3.new(0, -footOf(root, hum) - 3, 0), rayParams())
+					local floor = under and under.Instance:GetVelocityAtPosition(under.Position)
+					if floor then
+						floor = Vector3.new(floor.X, 0, floor.Z)
+						flat = flat - floor
+						strange = strange - floor
+					end
+				end
+				if on.speed then
+					pushSince = nil -- o Correr do painel dá arranques por conta própria
+				elseif strange.Magnitude > walk * FORCE.PushMul + FORCE.PushAdd then
+					pushSince = pushSince or now
+				else
+					pushSince = nil
+				end
+				local limit = walk * FORCE.SpeedMul + FORCE.SpeedAdd
+				if on.speed then
+					limit = math.max(limit, 130) -- o super turbo do Correr dá um arranque de 95
+				end
+				local kicked = not on.speed
+					and flat.Magnitude > low
+					and (flat - lastFlat).Magnitude > walk * FORCE.KickMul + FORCE.KickAdd
+				return flat.Magnitude > limit
+					or kicked
+					or (pushSince ~= nil and (event ~= nil or now - pushSince > FORCE.PushTime))
+					or v.Y > jumpSpeed(hum) * FORCE.UpMul + FORCE.UpAdd
+					or root.AssemblyAngularVelocity.Magnitude > FORCE.Spin, flat
+			end
+
+			-- o passo que o seu teclado pede neste quadro, sem atravessar parede
+			local function ownStep(pos, move, speed, dt, params)
+				local flat = Vector3.new(move.X, 0, move.Z)
+				if flat.Magnitude < 0.05 then
+					return pos
+				end
+				local step = flat * (speed * dt)
+				for _, height in ipairs({ -1.5, 0.8 }) do
+					local wall = workspace:Raycast(pos + Vector3.new(0, height, 0), step + flat.Unit * 1.2, params)
+					if wall and wall.Normal.Y < 0.5 then
+						return pos
+					end
+				end
+				return pos + step
+			end
+			local function standUp(character, hum, now)
+				if hum.Sit then
+					hum.Sit = false
+				end
+				if now >= event.standAt and (hum.PlatformStand or DOWN[hum:GetState()] or hum:GetState() == State.Seated) then
+					event.standAt = now + 0.15
+					hum.PlatformStand = false
+					pcall(function()
+						hum:ChangeState(State.GettingUp)
+					end)
+				end
+				-- boneco mole: religa as juntas do corpo e desliga as que o golpe colocou (só no seu cliente)
+				if next(newJoints) and now >= event.jointsAt then
+					event.jointsAt = now + 0.25
+					for joint, at in pairs(newJoints) do
+						if at > event.start - 1.5 then
+							pcall(function()
+								joint.Enabled = false
+							end)
+						end
+					end
+					for _, item in ipairs(character:GetDescendants()) do
+						if item:IsA("Motor6D") and not item.Enabled then
+							item.Enabled = true
+						end
+					end
+				end
+			end
+			local function dropMovers()
+				for item, at in pairs(newMovers) do
+					if at > event.start - 1.5 then
+						newMovers[item] = nil
+						pcall(function()
+							item:Destroy()
+						end)
+					end
+				end
+			end
+
+			track(RunService.Heartbeat:Connect(function(dt)
+				if not forceOn then
+					return
+				end
+				local character = LocalPlayer.Character
+				local root = character and character:FindFirstChild("HumanoidRootPart")
+				local hum = character and character:FindFirstChildOfClass("Humanoid")
+				if not root or not hum then
+					forget()
+					return
+				end
+				if watched ~= character then
+					watch(character, hum)
+				end
+				if exempt(character, hum) then
+					forget()
+					return
+				end
+				local now = os.clock()
+				dt = math.min(type(dt) == "number" and dt or 1 / 60, 0.1)
+				local owned = mine(root)
+				local hit, flat = readHit(character, root, hum, now, owned)
+
+				if not event then
+					if not hit then
+						-- andando, ou mudou de lugar sem golpe (teleporte do painel ou do jogo): este é o novo ponto bom
+						safe, lastFlat = root.CFrame, flat
+						return
+					end
+					if not safe then
+						-- acabou de nascer, teleportar ou ser solto: sem ponto para voltar, só corta a velocidade
+						root.AssemblyLinearVelocity = ZERO
+						root.AssemblyAngularVelocity = ZERO
+						lastFlat = ZERO
+						return
+					end
+					local look = safe.LookVector
+					event = { pos = safe.Position, yaw = math.atan2(-look.X, -look.Z), start = now, last = now, standAt = 0, jointsAt = 0 }
+					setState(hum, State.Seated, false)
+				end
+				if hit or not owned then
+					event.last = now
+				end
+				if now - event.start > FORCE.GiveUp and not owned then
+					forget()
+					return
+				end
+
+				standUp(character, hum, now)
+				dropMovers()
+
+				local move = hum.MoveDirection
+				local params = rayParams()
+				local pos = ownStep(event.pos, move, hum.WalkSpeed, dt, params)
+				local rise = 0
+				if owned then
+					-- altura continua da física (pular, cair, subir rampa), menos quando é o golpe que te levanta
+					local v = root.AssemblyLinearVelocity
+					local top = jumpSpeed(hum) * 1.1
+					local climbed = root.Position.Y - event.pos.Y
+					local fell = -climbed > math.max(0, -v.Y) * dt * 2 + 3
+					-- no quadro em que o servidor solta, a altura ainda é a de lá: fica a guardada
+					if event.owned ~= false and v.Y <= top and climbed <= top * dt + 1.5 and not fell then
+						pos = Vector3.new(pos.X, root.Position.Y, pos.Z)
+						rise = v.Y
+					end
+				else
+					local ground = workspace:Raycast(pos + Vector3.new(0, 1, 0), Vector3.new(0, -12, 0), params)
+					if ground then
+						pos = Vector3.new(pos.X, ground.Position.Y + footOf(root, hum), pos.Z)
+					end
+				end
+				if Vector3.new(move.X, 0, move.Z).Magnitude > 0.05 then
+					event.yaw = math.atan2(-move.X, -move.Z)
+				end
+				event.pos = pos
+				event.cframe = CFrame.new(pos) * CFrame.Angles(0, event.yaw, 0)
+				event.root, event.owned = root, owned
+				local wanted = Vector3.new(move.X * hum.WalkSpeed, rise, move.Z * hum.WalkSpeed)
+				root.CFrame = event.cframe
+				root.AssemblyLinearVelocity = wanted
+				root.AssemblyAngularVelocity = ZERO
+				lastFlat = Vector3.new(wanted.X, 0, wanted.Z)
+				pushSince = nil
+				if now - event.last > FORCE.Hold then
+					safe = event.cframe
+					finish()
+				end
+			end))
+			-- com o servidor no comando, a posição dele chega entre um quadro e outro: desenha você no lugar certo
+			track(RunService.RenderStepped:Connect(function()
+				if forceOn and event and event.owned == false and event.root and event.root.Parent then
+					event.root.CFrame = event.cframe
+				end
+			end))
+
+			-- corpo dos outros e objeto solto em alta velocidade não batem em você (só no seu cliente)
+			local function collectOthers(rootPos)
+				otherParts = {}
+				for _, player in ipairs(Players:GetPlayers()) do
+					local character = player ~= LocalPlayer and player.Character
+					local root = character and character:FindFirstChild("HumanoidRootPart")
+					if root and (root.Position - rootPos).Magnitude < FORCE.PlayerRadius then
+						for _, item in ipairs(character:GetDescendants()) do
+							if item:IsA("BasePart") then
+								otherParts[#otherParts + 1] = item
+							end
+						end
+					end
+				end
+			end
+			local function giveBack(all)
+				local now = os.clock()
+				for part, untilAt in pairs(softened) do
+					if all or now >= untilAt then
+						softened[part] = nil
+						pcall(function()
+							part.CanCollide = true
+						end)
+					end
+				end
+			end
+			local function soften(part, seconds)
+				if part.CanCollide then
+					part.CanCollide = false
+					softened[part] = os.clock() + seconds
+				elseif softened[part] then
+					softened[part] = os.clock() + seconds
+				end
+			end
+			track(RunService.Stepped:Connect(function()
+				if not forceOn then
+					return
+				end
+				local character = LocalPlayer.Character
+				local root = character and character:FindFirstChild("HumanoidRootPart")
+				if not root then
+					return
+				end
+				local now = os.clock()
+				local pos = root.Position
+				if now >= otherAt then
+					otherAt = now + 1
+					pcall(collectOthers, pos)
+				end
+				for _, part in ipairs(otherParts) do
+					if part.Parent then
+						soften(part, 1.5)
+					end
+				end
+				if now >= nextScan then
+					nextScan = now + 0.05
+					pcall(function()
+						local params = OverlapParams.new()
+						params.FilterType = Enum.RaycastFilterType.Exclude
+						params.FilterDescendantsInstances = { character }
+						for _, part in ipairs(workspace:GetPartBoundsInRadius(pos, FORCE.PartRadius, params)) do
+							-- embaixo dos pés fica de fora: pode ser um veículo que está te levando
+							if not part.Anchored and part.Position.Y > pos.Y - 2
+								and part.AssemblyLinearVelocity.Magnitude > FORCE.PartSpeed then
+								soften(part, 1.5)
+							end
+						end
+					end)
+				end
+				giveBack(false)
+			end))
+
+			surfaces.setForce = function(value)
+				forceOn = value
+				forget()
+				if not value then
+					unwatch()
+					giveBack(true)
+					otherParts, otherAt = {}, 0
+				end
+			end
+		end)()
+
 		surfaces.setAir = function(value)
 			airOn = value
 			if not value then
@@ -3790,6 +4334,8 @@ do
 			if surfaces.setPong then
 				surfaces.setPong(false)
 			end
+			surfaces.setInstant(false)
+			surfaces.setForce(false)
 			pcall(zoomRestore)
 			if SP.on then
 				SP.on, SP.pending = false, false
@@ -3913,6 +4459,8 @@ do
 		toggleCard(playerTab.List, 8, "Câmera infinita", sf.setZoom)
 		toggleCard(playerTab.List, 9, "Ponto de spawn", sf.setSpawn)
 		reg("trip", toggleCard(playerTab.List, 10, "Tropeçar", sf.setTrip))
+		reg("instant", toggleCard(playerTab.List, 11, "Interação instantânea", sf.setInstant))
+		reg("force", toggleCard(playerTab.List, 12, "Anti force", sf.setForce))
 	end
 end
 
@@ -3936,6 +4484,8 @@ do
 			{ id = "water", text = "Andar na água" },
 			{ id = "ctp", text = "Teleporte no clique" },
 			{ id = "trip", text = "Tropeçar" },
+			{ id = "instant", text = "Interação instantânea" },
+			{ id = "force", text = "Anti force" },
 			{ id = "orq", text = "Auto Orquestra" },
 		}
 		local binds = { panel = CONFIG.ToggleKey, fly = Enum.KeyCode.F } -- [id] = Enum.KeyCode
@@ -8417,6 +8967,477 @@ featureApi.unload = function()
 		end)
 	end)
 end
+-- ===================== tags personalizadas + auras =====================
+-- Uma tag é uma tabela pequena (texto, fonte, cores, efeito, aura) que vai junto no aviso de presença: cada
+-- usuário do painel monta a tag e a aura dos outros no próprio cliente. Tudo que chega do canal é validado aqui.
+__PV_STAGE = "tags"
+featureApi.tags = (function()
+	local T = {}
+	local TEXT_MAX = 18
+	local GLYPH = "[%z\1-\127\194-\244][\128-\191]*"
+
+	T.FONTS = {
+		"FredokaOne", "GrenzeGotisch", "Creepster", "Merriweather", "Fantasy", "Antique", "Fondamento",
+		"GothamBold", "GothamBlack", "LuckiestGuy", "Bangers", "PermanentMarker", "SpecialElite", "Arcade", "SciFi",
+		"Michroma", "Sarpanch", "Oswald", "TitilliumWeb", "DenkOne", "Cartoon", "IndieFlower", "AmaticSC", "Kalam",
+		"Jura", "Bodoni", "Garamond",
+	}
+	T.PALETTE = {
+		"FFFFFF", "C9CED6", "6B7280", "101014", "FF2A2A", "8A0A12", "FF7A1A", "FFC21A", "FFF27A", "8BE01A", "3FBF6A",
+		"19E0B0", "4FD8FF", "2F7BFF", "1B2BB8", "9A4DFF", "D24BFF", "FF4FB0", "FFC0DC", "7A4A22",
+	}
+	T.EFFECTS = { "parado", "brilho", "pulsar", "arcoiris", "tremer" }
+	T.EFFECT_NAMES = { parado = "Parado", brilho = "Brilho", pulsar = "Pulsar", arcoiris = "Arco-íris", tremer = "Tremer" }
+	T.SIZES = { "1", "2", "3" }
+	T.SIZE_NAMES = { ["1"] = "Pequeno", ["2"] = "Médio", ["3"] = "Grande" }
+	local SIZE_STUDS = { ["1"] = 0.9, ["2"] = 1.3, ["3"] = 1.8 }
+
+	T.AURAS = { "nenhuma", "pesadelo", "ceifador", "abissal", "fogoazul", "eterno", "fogobranco" }
+	T.AURA_NAMES = {
+		nenhuma = "Nenhuma", pesadelo = "Pesadelo", ceifador = "Ceifador", abissal = "Abissal", fogoazul = "Fogo azul",
+		eterno = "Eterno", fogobranco = "Fogo branco",
+	}
+
+	local function setOf(list)
+		local out = {}
+		for _, item in ipairs(list) do
+			out[item] = true
+		end
+		return out
+	end
+	local IS_FONT, IS_EFFECT, IS_SIZE, IS_AURA = setOf(T.FONTS), setOf(T.EFFECTS), setOf(T.SIZES), setOf(T.AURAS)
+
+	function T.hex(text)
+		local found = type(text) == "string" and string.match(text, "^%s*#?(%x%x%x%x%x%x)%s*$")
+		return found and string.upper(found) or nil
+	end
+	local function color(hexText)
+		return Color3.fromRGB(
+			tonumber(string.sub(hexText, 1, 2), 16),
+			tonumber(string.sub(hexText, 3, 4), 16),
+			tonumber(string.sub(hexText, 5, 6), 16)
+		)
+	end
+	T.color = color
+
+	function T.cleanText(text)
+		text = type(text) == "string" and text or ""
+		text = string.gsub(text, "[%c%s]+", " ")
+		text = string.match(text, "^%s*(.-)%s*$") or ""
+		local out, count = {}, 0
+		for glyph in string.gmatch(text, GLYPH) do
+			count = count + 1
+			if count > TEXT_MAX then
+				break
+			end
+			out[count] = glyph
+		end
+		return table.concat(out), math.min(count, TEXT_MAX)
+	end
+
+	-- nil = tag original (USER verde)
+	function T.sanitize(raw)
+		if type(raw) ~= "table" then
+			return nil
+		end
+		local text = T.cleanText(raw.x)
+		return {
+			x = text ~= "" and text or "USER",
+			f = IS_FONT[raw.f] and raw.f or "FredokaOne",
+			a = T.hex(raw.a) or "FFFFFF",
+			b = T.hex(raw.b) or T.hex(raw.a) or "FFFFFF",
+			o = T.hex(raw.o) or "101014",
+			e = IS_EFFECT[raw.e] and raw.e or "parado",
+			z = IS_SIZE[raw.z] and raw.z or "2",
+			k = raw.k == "1" and "1" or "0", -- caixa atrás do texto
+			r = IS_AURA[raw.r] and raw.r or "nenhuma",
+			c = T.hex(raw.c) or "", -- cor da aura; vazio = cor própria dela
+		}
+	end
+
+	function T.signature(cfg)
+		if not cfg then
+			return ""
+		end
+		return table.concat({ cfg.x, cfg.f, cfg.a, cfg.b, cfg.o, cfg.e, cfg.z, cfg.k, cfg.r, cfg.c }, "\1")
+	end
+
+	-- ---------- desenho da tag ----------
+	-- Preenche `parent` com a tag e devolve a função que a anima (t em segundos, altura em pixels).
+	function T.paint(parent, cfg)
+		local holder = Instance.new("Frame")
+		holder.Name = "Holder"
+		holder.AnchorPoint = Vector2.new(0.5, 0.5)
+		holder.Position = UDim2.fromScale(0.5, 0.5)
+		holder.Size = UDim2.fromScale(1, 1)
+		holder.BackgroundTransparency = 1
+		holder.BorderSizePixel = 0
+		holder.Parent = parent
+		local scale = Instance.new("UIScale")
+		scale.Parent = holder
+
+		if cfg.k == "1" then
+			holder.BackgroundTransparency = 0.25
+			holder.BackgroundColor3 = color(cfg.o)
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0.28, 0)
+			corner.Parent = holder
+			local edge = Instance.new("UIStroke")
+			edge.Name = "Edge"
+			edge.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+			edge.Color = color(cfg.a)
+			edge.Thickness = 1.5
+			edge.Parent = holder
+		end
+
+		local text = Instance.new("TextLabel")
+		text.Name = "Title"
+		text.AnchorPoint = Vector2.new(0.5, 0.5)
+		text.Position = UDim2.fromScale(0.5, 0.5)
+		text.Size = UDim2.fromScale(0.92, 0.86)
+		text.BackgroundTransparency = 1
+		text.Font = Enum.Font[cfg.f]
+		text.Text = cfg.x
+		text.TextScaled = true
+		text.TextColor3 = Color3.new(1, 1, 1)
+		text.Parent = holder
+		local gradient = Instance.new("UIGradient")
+		gradient.Rotation = 90
+		gradient.Color = ColorSequence.new(color(cfg.a), color(cfg.b))
+		gradient.Parent = text
+		local outlineStroke = Instance.new("UIStroke")
+		outlineStroke.Name = "Outline"
+		outlineStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+		outlineStroke.LineJoinMode = Enum.LineJoinMode.Round
+		outlineStroke.Color = color(cfg.o)
+		outlineStroke.Thickness = 1.5
+		outlineStroke.Parent = text
+
+		local effect = cfg.e
+		if effect == "brilho" then
+			local low, high = gradient.Color.Keypoints[1].Value, gradient.Color.Keypoints[#gradient.Color.Keypoints].Value
+			gradient.Rotation = 20
+			gradient.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, low),
+				ColorSequenceKeypoint.new(0.4, high),
+				ColorSequenceKeypoint.new(0.5, low:Lerp(Color3.new(1, 1, 1), 0.8)),
+				ColorSequenceKeypoint.new(0.6, high),
+				ColorSequenceKeypoint.new(1, low),
+			})
+		end
+		return function(t, height)
+			if height and height > 0 then
+				-- o contorno é em pixels; acompanha o tamanho da tag para não engolir o texto de longe
+				outlineStroke.Thickness = math.max(0.5, math.min(4, height * 0.055))
+			end
+			if effect == "brilho" then
+				gradient.Offset = Vector2.new((t * 0.6) % 2 - 1, 0)
+			elseif effect == "arcoiris" then
+				gradient.Rotation = 0
+				gradient.Color = ColorSequence.new(
+					Color3.fromHSV((t * 0.2) % 1, 0.75, 1),
+					Color3.fromHSV((t * 0.2 + 0.35) % 1, 0.75, 1)
+				)
+			elseif effect == "pulsar" then
+				scale.Scale = 0.95 + 0.07 * math.sin(t * 3.2)
+			elseif effect == "tremer" then
+				local strong = (t * 0.7) % 1 < 0.35 and 1 or 0.25
+				holder.Rotation = math.noise(t * 11, 1) * 7 * strong
+				holder.Position = UDim2.fromScale(0.5 + math.noise(t * 13, 2) * 0.03 * strong, 0.5 + math.noise(t * 13, 3) * 0.08 * strong)
+			end
+		end
+	end
+
+	-- tag em cima da cabeça; tamanho em studs
+	function T.billboard(head, cfg, heightStuds)
+		local h = SIZE_STUDS[cfg.z]
+		local _, count = T.cleanText(cfg.x)
+		local w = math.max(h * 1.8, h * (0.62 * count + 0.8))
+		local gui = Instance.new("BillboardGui")
+		gui.Adornee = head
+		gui.Size = UDim2.fromScale(w, h)
+		gui.SizeOffset = Vector2.new(0, 0.5)
+		gui.StudsOffset = Vector3.new(0, heightStuds - 0.3, 0)
+		gui.AlwaysOnTop = true
+		gui.LightInfluence = 0
+		gui.MaxDistance = 150
+		gui.ResetOnSpawn = false
+		local animate = T.paint(gui, cfg)
+		return gui, function(t)
+			animate(t, gui.AbsoluteSize.Y)
+		end
+	end
+
+	-- ---------- auras (partículas que já vêm com o Roblox + círculo desenhado no chão) ----------
+	local FIRE = "rbxasset://textures/particles/fire_main.dds"
+	local SMOKE = "rbxasset://textures/particles/smoke_main.dds"
+	local SPARK = "rbxasset://textures/particles/sparkles_main.dds"
+
+	local function curve(points)
+		local keys = {}
+		for index, point in ipairs(points) do
+			keys[index] = NumberSequenceKeypoint.new(point[1], point[2])
+		end
+		return NumberSequence.new(keys)
+	end
+	local function emitter(parent, spec)
+		local e = Instance.new("ParticleEmitter")
+		e.Name = "PV_Aura"
+		e.Texture = spec.texture
+		e.Color = ColorSequence.new(spec.c1, spec.c2 or spec.c1)
+		e.LightEmission = spec.glow or 0
+		e.LightInfluence = 0
+		e.Rate = spec.rate
+		e.Lifetime = NumberRange.new(spec.life[1], spec.life[2])
+		e.Speed = NumberRange.new(spec.speed[1], spec.speed[2])
+		e.SpreadAngle = spec.spread or Vector2.new(20, 20)
+		e.Rotation = NumberRange.new(0, 360)
+		e.RotSpeed = NumberRange.new(-70, 70)
+		e.Acceleration = Vector3.new(0, spec.rise or 0, 0)
+		e.Drag = spec.drag or 0
+		e.Size = curve(spec.size)
+		e.Transparency = curve(spec.fade)
+		e.LockedToPart = spec.locked == true
+		e.ZOffset = spec.z or 0
+		e.Parent = parent
+		return e
+	end
+	local FADE = { { 0, 1 }, { 0.15, 0.25 }, { 0.6, 0.55 }, { 1, 1 } }
+	local SOLID = { { 0, 1 }, { 0.2, 0.1 }, { 0.7, 0.35 }, { 1, 1 } }
+
+	local function flames(at, c1, c2, strength)
+		emitter(at, {
+			texture = FIRE, c1 = c1, c2 = c2, glow = 1, rate = 34 * strength, life = { 0.7, 1.3 }, speed = { 2, 5 }, rise = 5,
+			spread = Vector2.new(28, 28), size = { { 0, 1.6 }, { 0.35, 3.1 * strength }, { 1, 0.4 } }, fade = FADE, z = -0.6,
+		})
+	end
+	local function smoke(at, c, rate, size)
+		emitter(at, {
+			texture = SMOKE, c1 = c, rate = rate, life = { 1.1, 2 }, speed = { 1, 3 }, rise = 3, drag = 1,
+			spread = Vector2.new(60, 60), size = { { 0, size * 0.5 }, { 0.5, size }, { 1, size * 1.3 } }, fade = FADE, z = -1,
+		})
+	end
+	local function sparks(at, c1, c2, rate, size)
+		emitter(at, {
+			texture = SPARK, c1 = c1, c2 = c2, glow = 1, rate = rate, life = { 0.9, 1.9 }, speed = { 1.5, 4.5 }, rise = 1.5,
+			spread = Vector2.new(180, 180), size = { { 0, size }, { 0.5, size * 0.7 }, { 1, 0 } }, fade = SOLID, z = 0.4,
+		})
+	end
+
+	-- círculo mágico: anéis, estrela e bolinhas feitos só com Frames num SurfaceGui
+	local function circle(folder, c, studs, points)
+		local part = Instance.new("Part")
+		part.Name = "PV_AuraCircle"
+		part.Size = Vector3.new(studs, 0.05, studs)
+		part.Transparency = 1
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		local gui = Instance.new("SurfaceGui")
+		gui.Face = Enum.NormalId.Top
+		gui.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+		gui.CanvasSize = Vector2.new(600, 600)
+		gui.LightInfluence = 0
+		gui.Brightness = 2
+		gui.Parent = part
+		local disc = Instance.new("Frame")
+		disc.Name = "Disc"
+		disc.AnchorPoint = Vector2.new(0.5, 0.5)
+		disc.Position = UDim2.fromScale(0.5, 0.5)
+		disc.Size = UDim2.fromOffset(600, 600)
+		disc.BackgroundTransparency = 1
+		disc.Parent = gui
+		local function ring(x, y, diameter, thickness, fill)
+			local f = Instance.new("Frame")
+			f.AnchorPoint = Vector2.new(0.5, 0.5)
+			f.Position = UDim2.fromOffset(300 + x, 300 + y)
+			f.Size = UDim2.fromOffset(diameter, diameter)
+			f.BackgroundColor3 = c
+			f.BackgroundTransparency = fill or 1
+			f.BorderSizePixel = 0
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0.5, 0)
+			corner.Parent = f
+			local stroke = Instance.new("UIStroke")
+			stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+			stroke.Color = c
+			stroke.Thickness = thickness
+			stroke.Parent = f
+			f.Parent = disc
+		end
+		local function line(x1, y1, x2, y2, thickness)
+			local f = Instance.new("Frame")
+			local dx, dy = x2 - x1, y2 - y1
+			f.AnchorPoint = Vector2.new(0.5, 0.5)
+			f.Position = UDim2.fromOffset(300 + (x1 + x2) / 2, 300 + (y1 + y2) / 2)
+			f.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), thickness)
+			f.Rotation = math.deg(math.atan2(dy, dx))
+			f.BackgroundColor3 = c
+			f.BorderSizePixel = 0
+			f.Parent = disc
+		end
+		ring(0, 0, 560, 7)
+		ring(0, 0, 500, 3)
+		ring(0, 0, 190, 5)
+		ring(0, 0, 150, 2, 0.8)
+		local radius, skip = 248, points == 5 and 2 or 1
+		if points == 6 then
+			skip = 2
+		end
+		for i = 0, points - 1 do
+			local a = math.rad(i * 360 / points - 90)
+			local b = math.rad((i + skip) * 360 / points - 90)
+			line(math.cos(a) * radius, math.sin(a) * radius, math.cos(b) * radius, math.sin(b) * radius, 5)
+			ring(math.cos(a) * 264, math.sin(a) * 264, 46, 5, 0.55)
+		end
+		for i = 0, 47 do
+			local a = math.rad(i * 7.5)
+			local inner = i % 4 == 0 and 255 or 264
+			line(math.cos(a) * inner, math.sin(a) * inner, math.cos(a) * 275, math.sin(a) * 275, 4)
+		end
+		part.Parent = folder
+		return part, disc
+	end
+
+	-- devolve { root, step(t), destroy() }
+	local function makeAura(made, character, root, hum, cfg, folder)
+		local function at(part, offset)
+			local a = Instance.new("Attachment")
+			a.Name = "PV_Aura"
+			a.Position = offset
+			a.Parent = part
+			made[#made + 1] = a
+			return a
+		end
+		local function pick(default)
+			return cfg.c ~= "" and color(cfg.c) or color(default)
+		end
+		local BLACK = Color3.fromRGB(8, 4, 8)
+		local WHITE = Color3.new(1, 1, 1)
+		-- distância do centro do personagem até o chão (R6: HipHeight 0 e pernas de 2 studs)
+		local foot = root.Size.Y / 2 + (hum.HipHeight > 0 and hum.HipHeight or 2)
+		local disc, disc2, part, part2 = nil, nil, nil, nil
+		local feet = Vector3.new(0, 0.6 - foot, 0)
+		local middle = Vector3.new(0, 0, 0)
+
+		if cfg.r == "pesadelo" then
+			local c = pick("FF1A1A")
+			flames(at(root, feet), c, c:Lerp(BLACK, 0.45), 1.15)
+			flames(at(root, middle), c, c:Lerp(BLACK, 0.3), 0.8)
+			smoke(at(root, middle), BLACK, 9, 3.2)
+			sparks(at(root, middle), c:Lerp(WHITE, 0.5), c, 12, 0.35)
+		elseif cfg.r == "ceifador" then
+			local c = pick("D02BFF")
+			part, disc = circle(folder, c, 11, 5)
+			smoke(at(root, feet), c:Lerp(BLACK, 0.35), 12, 3.4)
+			sparks(at(root, middle), c:Lerp(WHITE, 0.4), c, 16, 0.4)
+			flames(at(root, Vector3.new(0, 1.5, 0)), c, c:Lerp(BLACK, 0.4), 0.6)
+		elseif cfg.r == "abissal" then
+			local c = pick("FF1F2E")
+			smoke(at(root, Vector3.new(0, 2.5, 0)), BLACK, 22, 4.4)
+			smoke(at(root, feet), BLACK, 14, 3.6)
+			flames(at(root, feet), c, c:Lerp(BLACK, 0.5), 1.4)
+			flames(at(root, Vector3.new(0, 2.5, 0)), c, c:Lerp(BLACK, 0.6), 0.9)
+		elseif cfg.r == "fogoazul" then
+			local c = pick("2F7BFF")
+			flames(at(root, feet), c:Lerp(WHITE, 0.35), c, 1.2)
+			flames(at(root, middle), c:Lerp(WHITE, 0.55), c, 0.7)
+			sparks(at(root, middle), WHITE, c, 14, 0.4)
+		elseif cfg.r == "eterno" then
+			local c = pick("5CDCFF")
+			part, disc = circle(folder, c, 9, 6)
+			part2, disc2 = circle(folder, c:Lerp(WHITE, 0.4), 5, 12)
+			sparks(at(root, middle), WHITE, c, 22, 0.45)
+		elseif cfg.r == "fogobranco" then
+			local c = pick("FFFFFF")
+			local function small(partName, offset, strength)
+				local p = character:FindFirstChild(partName)
+				if p and p:IsA("BasePart") then
+					flames(at(p, offset), c, c, strength)
+					return true
+				end
+			end
+			small("Head", Vector3.new(-0.2, 0.15, -0.55), 0.16)
+			small("Head", Vector3.new(0.2, 0.15, -0.55), 0.16)
+			for _, sideName in ipairs({ "Left", "Right" }) do
+				if not small(sideName .. "Hand", middle, 0.4) then
+					small(sideName .. " Arm", Vector3.new(0, -0.9, 0), 0.4)
+				end
+				if not small(sideName .. "Foot", middle, 0.4) then
+					small(sideName .. " Leg", Vector3.new(0, -0.9, 0), 0.4)
+				end
+			end
+		end
+		if part then
+			made[#made + 1] = part
+		end
+		if part2 then
+			made[#made + 1] = part2
+		end
+		return {
+			root = root,
+			step = function(t)
+				if not part or not root.Parent then
+					return
+				end
+				local base = root.Position - Vector3.new(0, foot - 0.08, 0)
+				part.CFrame = CFrame.new(base)
+				disc.Rotation = (t * 24) % 360
+				if part2 then
+					part2.CFrame = CFrame.new(base + Vector3.new(0, 0.05, 0))
+					disc2.Rotation = (-t * 50) % 360
+				end
+			end,
+			destroy = function()
+				for _, item in ipairs(made) do
+					pcall(function()
+						item:Destroy()
+					end)
+				end
+			end,
+		}
+	end
+
+	function T.aura(character, root, hum, cfg, folder)
+		if cfg.r == "nenhuma" then
+			return nil
+		end
+		local made = {}
+		local ok, aura = pcall(makeAura, made, character, root, hum, cfg, folder)
+		if not ok then
+			for _, item in ipairs(made) do -- falhou no meio: não deixa pedaço de aura solto
+				item:Destroy()
+			end
+			error(aura, 0)
+		end
+		return aura
+	end
+
+	-- ---------- minha tag (salva no arquivo de opções do painel) ----------
+	local HttpService = game:GetService("HttpService")
+	local SAVE_KEY = "tag:minha"
+	T.mine = nil
+	T.onChange = nil
+	pcall(function()
+		local saved = featureApi.persist.get(SAVE_KEY)
+		if type(saved) == "string" and saved ~= "" then
+			T.mine = T.sanitize(HttpService:JSONDecode(saved))
+		end
+	end)
+	function T.setMine(cfg)
+		T.mine = T.sanitize(cfg)
+		pcall(function()
+			featureApi.persist.set(SAVE_KEY, T.mine and HttpService:JSONEncode(T.mine) or "")
+		end)
+		if T.onChange then
+			pcall(T.onChange)
+		end
+	end
+	return T
+end)()
+
 -- Tag "USER" na cabeça de quem usa o painel (mesmo canal ntfy.sh e mesmo aviso do Lua UI).
 -- Quem avisou com o mesmo JobId do servidor ganha a tag; a sua aparece sempre. Sai junto com o painel.
 do
@@ -8455,6 +9476,8 @@ do
 	local alive = true
 	local presence = {} -- [userId] = jobId do último aviso
 	local presenceInfo = {} -- [userId] = {j, n, d} (para a aba Usuários)
+	local tags = featureApi.tags
+	local styles = {} -- [userId] = tag personalizada que a pessoa publicou
 
 	local function httpRequest()
 		local fn = env.request or env.http_request
@@ -8503,6 +9526,7 @@ do
 				n = localPlayer.Name,
 				d = localPlayer.DisplayName,
 				j = game.JobId,
+				t = tags.mine or "", -- "" = tag original
 			})
 		end)
 		if not okEncode then
@@ -8565,7 +9589,11 @@ do
 					end)
 					if okMsg and type(data) == "table" and tonumber(data.u) and type(data.j) == "string" then
 						presence[tonumber(data.u)] = data.j
-					presenceInfo[tonumber(data.u)] = { j = data.j, n = tostring(data.n or ""), d = tostring(data.d or "") }
+						-- aviso sem o campo t vem do Lua UI ou de versão antiga: mantém a tag que já era conhecida
+						if data.t ~= nil then
+							styles[tonumber(data.u)] = tags.sanitize(data.t)
+						end
+						presenceInfo[tonumber(data.u)] = { j = data.j, n = tostring(data.n or ""), d = tostring(data.d or "") }
 					end
 				end
 			end
@@ -8616,32 +9644,119 @@ do
 		return gui
 	end
 
+	local live = {} -- [player] = { head, root, sig, tag, animate, aura }
+	local auraFolder = nil
+
+	local function styleOf(player)
+		if player == localPlayer then
+			return tags.mine
+		end
+		return styles[player.UserId]
+	end
+
+	local function drop(player)
+		local item = live[player]
+		if not item then
+			return
+		end
+		live[player] = nil
+		pcall(function()
+			item.tag:Destroy()
+		end)
+		if item.aura then
+			item.aura.destroy()
+		end
+	end
+
+	local function build(player, character, head)
+		local cfg = styleOf(player)
+		local item = { head = head, sig = tags.signature(cfg) }
+		if cfg then
+			item.tag, item.animate = tags.billboard(head, cfg, TAG_HEIGHT_STUDS)
+			item.tag.Name = TAG_NAME
+			item.tag.Parent = head
+			local root = character:FindFirstChild("HumanoidRootPart")
+			local hum = character:FindFirstChildOfClass("Humanoid")
+			if root and hum and cfg.r ~= "nenhuma" then
+				if not auraFolder or not auraFolder.Parent then
+					auraFolder = Instance.new("Folder")
+					auraFolder.Name = "PV_Auras"
+					auraFolder.Parent = workspace
+				end
+				local okAura, aura = pcall(tags.aura, character, root, hum, cfg, auraFolder)
+				if okAura then
+					item.aura = aura
+				else
+					pcall(warn, "[ParkVoice Tag] aura não montou: " .. tostring(aura))
+				end
+			elseif cfg.r ~= "nenhuma" then
+				item.sig = nil -- personagem ainda carregando: monta de novo na próxima volta
+			end
+		else
+			item.tag = makeTag(head)
+		end
+		live[player] = item
+	end
+
 	local function refreshTags()
+		local here = {}
 		for _, player in ipairs(Players:GetPlayers()) do
+			here[player] = true
 			local character = player.Character
 			local head = character and character:FindFirstChild("Head")
-			if head then
-				local tag = head:FindFirstChild(TAG_NAME)
-				if usesScript(player) then
-					if not tag then
-						pcall(makeTag, head)
-					end
-				elseif tag then
-					tag:Destroy()
-				end
+			local item = live[player]
+			if not head or not usesScript(player) then
+				drop(player)
+			elseif not item or item.head ~= head or not item.tag.Parent or item.sig ~= tags.signature(styleOf(player)) then
+				drop(player)
+				pcall(build, player, character, head)
+			end
+		end
+		for player in pairs(live) do
+			if not here[player] then
+				drop(player)
 			end
 		end
 	end
 
-	local function removeAllTags()
-		for _, player in ipairs(Players:GetPlayers()) do
-			local character = player.Character
-			local head = character and character:FindFirstChild("Head")
-			local tag = head and head:FindFirstChild(TAG_NAME)
-			if tag then
-				tag:Destroy()
+	local stepFailed = false
+	local stepConn = game:GetService("RunService").RenderStepped:Connect(function()
+		local now = os.clock() % 1000
+		for _, item in pairs(live) do
+			local okStep, err = pcall(function()
+				if item.animate then
+					item.animate(now)
+				end
+				if item.aura then
+					item.aura.step(now)
+				end
+			end)
+			if not okStep and not stepFailed then
+				stepFailed = true
+				pcall(warn, "[ParkVoice Tag] animação: " .. tostring(err))
 			end
 		end
+	end)
+
+	local function removeAllTags()
+		local all = {}
+		for player in pairs(live) do
+			all[#all + 1] = player
+		end
+		for _, player in ipairs(all) do
+			drop(player)
+		end
+		if auraFolder then
+			auraFolder:Destroy()
+			auraFolder = nil
+		end
+	end
+
+	-- mudou na aba Tags: aparece na hora para você e vai para os outros quando você parar de mexer
+	local announceAt = nil
+	tags.onChange = function()
+		announceAt = os.clock() + 2.5
+		pcall(refreshTags)
 	end
 
 	local function stop()
@@ -8649,6 +9764,8 @@ do
 			return
 		end
 		alive = false
+		tags.onChange = nil
+		stepConn:Disconnect()
 		removeAllTags()
 		if env.__PV_TAG_USER and env.__PV_TAG_USER.stop == stop then
 			env.__PV_TAG_USER = nil
@@ -8664,10 +9781,24 @@ do
 		end
 	end)
 
-	-- publica uma vez e depois lê o canal
+	-- publica ao abrir, quando a tag muda e a cada 3 h (o canal guarda os avisos por 12 h)
 	task.spawn(function()
 		task.wait(1 + math.random() * 2)
 		pcall(announce)
+		local last = os.clock()
+		while alive do
+			task.wait(0.5)
+			local now = os.clock()
+			if alive and ((announceAt and now >= announceAt and now - last >= 6) or now - last > 10800) then
+				announceAt = nil
+				last = now
+				pcall(announce)
+			end
+		end
+	end)
+
+	task.spawn(function()
+		task.wait(3.5)
 		while alive do
 			pcall(poll)
 			task.wait(backoff or POLL_SECONDS)
@@ -8688,6 +9819,262 @@ do
 		end
 	end
 	featureApi.tagUsers = tagInfoFn
+end
+
+-- ===================== aba Tags (personalizar a própria tag e aura) =====================
+__PV_STAGE = "aba_tags"
+do
+	local tab = tabs["Tags"]
+	if tab then
+		local T = featureApi.tags
+		local page = tab.List
+		local order = 0
+		local painters = {} -- funções que atualizam o que está marcado
+		local previewAnim, previewBox = nil, nil
+		local function nextOrder()
+			order = order + 1
+			return order
+		end
+		-- o que está na tela; começa da tag salva
+		local function base()
+			return T.mine or T.sanitize({ x = "USER", f = "GothamBold", a = "3FBF6A", b = "3FBF6A", o = "0F2A1A", k = "1", z = "1" })
+		end
+		local function repaint()
+			for _, fn in ipairs(painters) do
+				pcall(fn)
+			end
+		end
+		local function change(fields)
+			local cfg = {}
+			for key, value in pairs(base()) do
+				cfg[key] = value
+			end
+			for key, value in pairs(fields) do
+				cfg[key] = value
+			end
+			T.setMine(cfg)
+			repaint()
+		end
+
+		local function section(text)
+			local item = label(page, "Section_" .. text, text, 20, THEME.Ink)
+			item.LayoutOrder = nextOrder()
+			item.Size = UDim2.new(1, 0, 0, 26)
+			item.TextXAlignment = Enum.TextXAlignment.Left
+		end
+		local function grid(name, parent, cell, gap)
+			local frame = Instance.new("Frame")
+			frame.Name = name
+			frame.LayoutOrder = nextOrder()
+			frame.Size = UDim2.new(1, 0, 0, 0)
+			frame.AutomaticSize = Enum.AutomaticSize.Y
+			frame.BackgroundTransparency = 1
+			frame.BorderSizePixel = 0
+			local layout = Instance.new("UIGridLayout")
+			layout.CellSize = cell
+			layout.CellPadding = UDim2.fromOffset(gap, gap)
+			layout.SortOrder = Enum.SortOrder.LayoutOrder
+			layout.Parent = frame
+			frame.Parent = parent
+			return frame
+		end
+		local DARK = Color3.fromRGB(44, 40, 52)
+		local function chip(parent, index, name, text, onClick)
+			local button = Instance.new("TextButton")
+			button.Name = name
+			button.LayoutOrder = index
+			button.BackgroundColor3 = DARK
+			button.BorderSizePixel = 0
+			button.AutoButtonColor = false
+			button.Font = THEME.Font
+			button.Text = text
+			button.TextSize = 16
+			button.TextColor3 = THEME.White
+			button.TextTruncate = Enum.TextTruncate.AtEnd
+			round(button, 10)
+			local edge = border(button, THEME.Brown, 2)
+			button.Parent = parent
+			pressable(button, 0.96, 1.04)
+			button.MouseButton1Click:Connect(onClick)
+			return button, edge
+		end
+		local function mark(edge, active)
+			edge.Color = active and THEME.Lime or THEME.Brown
+			edge.Thickness = active and 3.5 or 2
+		end
+		local function field(name, text, placeholder, width)
+			local box = Instance.new("TextBox")
+			box.Name = name
+			box.Size = width
+			box.BackgroundColor3 = THEME.White
+			box.BorderSizePixel = 0
+			box.ClearTextOnFocus = false
+			box.Font = THEME.Font
+			box.PlaceholderText = placeholder
+			box.PlaceholderColor3 = THEME.Muted
+			box.Text = text
+			box.TextColor3 = THEME.Ink
+			box.TextSize = 18
+			round(box, 10)
+			border(box, THEME.Brown, 2)
+			return box
+		end
+
+		-- ---------- prévia ----------
+		do
+			local stage = Instance.new("Frame")
+			stage.Name = "Previa"
+			stage.Position = UDim2.fromOffset(4, 4)
+			stage.Size = UDim2.new(1, -14, 0, 72)
+			stage.BackgroundColor3 = DARK
+			stage.BorderSizePixel = 0
+			stage.ClipsDescendants = true
+			round(stage, 14)
+			border(stage, THEME.Brown, 2.5)
+			-- fica fixa em cima: a lista rola por baixo e você vê a tag mudando
+			stage.Parent = page.Parent
+			page.Position = UDim2.fromOffset(0, 82)
+			page.Size = UDim2.new(1, 0, 1, -82)
+			local function draw()
+				if previewBox then
+					previewBox:Destroy()
+				end
+				local cfg = base()
+				local height = ({ ["1"] = 34, ["2"] = 48, ["3"] = 60 })[cfg.z]
+				previewBox = Instance.new("Frame")
+				previewBox.Name = "Tag"
+				previewBox.AnchorPoint = Vector2.new(0.5, 0.5)
+				previewBox.Position = UDim2.fromScale(0.5, 0.5)
+				local _, count = T.cleanText(cfg.x)
+				previewBox.Size = UDim2.new(0, math.max(80, math.min(380, height * (0.62 * count + 0.8))), 0, height)
+				previewBox.BackgroundTransparency = 1
+				previewBox.Parent = stage
+				local animate = T.paint(previewBox, cfg)
+				previewAnim = function(t)
+					animate(t, height)
+				end
+				previewAnim(0)
+			end
+			painters[#painters + 1] = draw
+			track(RunService.Heartbeat:Connect(function()
+				if previewAnim and page.Parent.Visible and window.Visible then
+					pcall(previewAnim, os.clock() % 1000)
+				end
+			end))
+		end
+
+		-- ---------- texto ----------
+		section("Texto da tag")
+		do
+			local box = field("Texto", base().x, "até 18 letras", UDim2.new(1, 0, 0, 40))
+			box.LayoutOrder = nextOrder()
+			box.Parent = page
+			box.FocusLost:Connect(function()
+				local text = T.cleanText(box.Text)
+				if text == "" then
+					text = "USER"
+				end
+				box.Text = text
+				if text ~= base().x then
+					change({ x = text })
+				end
+			end)
+			painters[#painters + 1] = function()
+				box.Text = base().x
+			end
+		end
+
+		-- ---------- fonte ----------
+		section("Fonte")
+		do
+			local frame = grid("Fontes", page, UDim2.new(1 / 3, -6, 0, 38), 8)
+			local edges = {}
+			for index, fontName in ipairs(T.FONTS) do
+				local button, edge = chip(frame, index, "Fonte_" .. fontName, fontName, function()
+					change({ f = fontName })
+				end)
+				button.Font = Enum.Font[fontName]
+				edges[fontName] = edge
+			end
+			painters[#painters + 1] = function()
+				local cfg = base()
+				for fontName, edge in pairs(edges) do
+					mark(edge, cfg.f == fontName)
+				end
+			end
+		end
+
+		-- ---------- cores ----------
+		local function colorRow(text, key, emptyText)
+			section(text)
+			local frame = grid("Cores_" .. key, page, UDim2.fromOffset(30, 30), 8)
+			local edges = {}
+			local function choose(value)
+				change({ [key] = value })
+			end
+			if emptyText then
+				local button, edge = chip(frame, 0, "Cor_original", "X", function()
+					choose("")
+				end)
+				button.TextSize = 18
+				edges[""] = edge
+			end
+			for index, hexText in ipairs(T.PALETTE) do
+				local button, edge = chip(frame, index, "Cor_" .. hexText, "", function()
+					choose(hexText)
+				end)
+				button.BackgroundColor3 = T.color(hexText)
+				edges[hexText] = edge
+			end
+			local box = field("Hex_" .. key, "", "#RRGGBB" .. (emptyText and " (X = " .. emptyText .. ")" or ""), UDim2.new(1, 0, 0, 34))
+			box.LayoutOrder = nextOrder()
+			box.Parent = page
+			box.FocusLost:Connect(function()
+				local value = T.hex(box.Text)
+				if value and value ~= base()[key] then
+					choose(value)
+				else
+					repaint()
+				end
+			end)
+			painters[#painters + 1] = function()
+				local value = base()[key]
+				for hexText, edge in pairs(edges) do
+					mark(edge, hexText == value)
+				end
+				box.Text = value ~= "" and "#" .. value or ""
+			end
+		end
+		colorRow("Cor de cima", "a")
+		colorRow("Cor de baixo", "b")
+		colorRow("Contorno", "o")
+
+		-- ---------- efeito, tamanho, fundo ----------
+		local function options(text, key, list, names, columns)
+			section(text)
+			local frame = grid("Opcoes_" .. key, page, UDim2.new(1 / columns, -7, 0, 38), 8)
+			local edges = {}
+			for index, value in ipairs(list) do
+				local _, edge = chip(frame, index, "Opcao_" .. value, names[value], function()
+					change({ [key] = value })
+				end)
+				edges[value] = edge
+			end
+			painters[#painters + 1] = function()
+				local current = base()[key]
+				for value, edge in pairs(edges) do
+					mark(edge, value == current)
+				end
+			end
+		end
+		options("Efeito", "e", T.EFFECTS, T.EFFECT_NAMES, 3)
+		options("Tamanho", "z", T.SIZES, T.SIZE_NAMES, 3)
+		options("Fundo", "k", { "0", "1" }, { ["0"] = "Só o texto", ["1"] = "Com caixa" }, 2)
+		options("Aura", "r", T.AURAS, T.AURA_NAMES, 3)
+		colorRow("Cor da aura", "c", "cor da própria aura")
+
+		repaint()
+	end
 end
 
 -- ===================== aba Usuários (só dono e amigos) =====================
